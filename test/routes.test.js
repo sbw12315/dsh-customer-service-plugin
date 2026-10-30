@@ -238,6 +238,178 @@ test('GET /api/meta 暴露维度与跃迁表，避免前后端各写一份', asy
   });
 });
 
+/* ── 每周复盘与回复学习（v0.17.0） ──────────────────────────────────────────
+ * 这组用例只锁「契约与边界」：状态/报告/结果形状、写接口要令牌、发出去记录
+ * 不会反向发送、工单 sent 能触发一次草稿 outcome。规则阈值/压缩细节在
+ * test/learning.test.js 里单独测，不在这里重复。
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+/** 在真实插件实例里造一条草稿，返回它的 id。 */
+function seedDraft(ctx, overrides = {}) {
+  const body =
+    overrides.finalBody ??
+    'Hello Ann,\n\nThank you for reaching out. The parcel is on its way.\n\nBest regards,\nSeed Customer Service';
+  const item = ctx.pluginRuntime.drafts.upsert({
+    platform: 'amazon',
+    storeId: 'seed-store',
+    storeName: 'Amazon-Seed-管理员',
+    caseId: `seed-case-${Math.random().toString(36).slice(2)}`,
+    buyer: 'Ann',
+    subject: 'Where is my order',
+    intent: 'shipping',
+    intentLabel: '未收到 / 物流',
+    body,
+    generatedBody: body,
+    generatedSource: 'template',
+    ...overrides,
+  });
+  return item.item.id;
+}
+
+test('GET /learning/status 与 /health.learning 形状稳定，且不泄漏正文', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    seedDraft(ctx);
+    const status = await call('GET', '/learning/status');
+    assert.equal(status.status, 200);
+    const data = status.payload.data;
+    assert.equal(typeof data.enabled, 'boolean');
+    assert.equal(typeof data.applyMode, 'string');
+    assert.equal(typeof data.running, 'boolean');
+    assert.equal(typeof data.memory.bytes, 'number');
+    assert.equal(typeof data.memory.capBytes, 'number');
+    assert.equal(typeof data.memory.rules.active, 'number');
+    assert.ok(data.schedule && typeof data.schedule.windowDays === 'number');
+    // 状态是给界面画卡片的，不该带草稿正文。
+    assert.equal(JSON.stringify(data).includes('Thank you for reaching out'), false);
+
+    const health = await call('GET', '/health');
+    assert.equal(health.status, 200);
+    assert.equal(typeof health.payload.data.learning.enabled, 'boolean');
+    assert.equal(typeof health.payload.data.learning.memoryBytes, 'number');
+    const meta = await call('GET', '/meta');
+    assert.ok(meta.payload.data.capabilities.includes('learning.weekly'), '旧后端没有这个能力位');
+    assert.ok(meta.payload.data.dimensions.learning, '学习枚举要由服务端下发');
+  });
+});
+
+test('GET /learning/report 无数据时返回 report:null；run/compact 可手动跑', async () => {
+  await withPlugin(async ({ call }) => {
+    const empty = await call('GET', '/learning/report');
+    assert.equal(empty.status, 200);
+    assert.equal(empty.payload.data.report, null);
+
+    const run = await call('POST', '/learning/run', { windowDays: 10 });
+    assert.equal(run.status, 200);
+    assert.ok(run.payload.data.report, '跑完要带回报告');
+    assert.equal(run.payload.data.report.window.days, 10);
+    assert.equal(typeof run.payload.data.report.sample.confirmed, 'number');
+    assert.ok(run.payload.data.status);
+
+    // 跑完必须能从 /learning/report 再读回来（证明周报真的落盘了，不是只返回一次）。
+    const latest = await call('GET', '/learning/report?week=latest');
+    assert.equal(latest.payload.data.report.week, run.payload.data.report.week);
+    assert.equal(latest.payload.data.report.runId, run.payload.data.report.runId);
+    const profile = await call('GET', '/learning/profile');
+    assert.equal(typeof profile.payload.data.profileVersion, 'number');
+    assert.ok(Array.isArray(profile.payload.data.rules));
+    assert.ok(profile.payload.data.caps);
+
+    const compact = await call('POST', '/learning/compact', {});
+    assert.equal(compact.status, 200);
+    assert.equal(typeof compact.payload.data.summary.beforeBytes, 'number');
+    assert.equal(typeof compact.payload.data.summary.afterBytes, 'number');
+    assert.ok(compact.payload.data.status);
+  });
+});
+
+test('POST /drafts/:id/outcome：原样采用 / 改过采用 / 重复记录 409 / 可更正', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    const id = seedDraft(ctx);
+    const bad = await call('POST', `/drafts/${id}/outcome`, { kind: 'maybe' });
+    assert.equal(bad.status, 400, 'kind 写错要拒绝，不能猜成 sent');
+    const accepted = await call('POST', `/drafts/${id}/outcome`, { kind: 'sent' });
+    assert.equal(accepted.status, 200);
+    assert.equal(accepted.payload.data.outcome.kind, 'accepted');
+    assert.equal(accepted.payload.data.item.outcome.kind, 'accepted');
+    // 记录发出结果不等于发送：正文不许被改写、状态也不许变成 sent。
+    assert.equal(accepted.payload.data.item.status, 'draft');
+    assert.match(accepted.payload.data.item.body, /parcel is on its way/);
+
+    const dupe = await call('POST', `/drafts/${id}/outcome`, { kind: 'sent' });
+    assert.equal(dupe.status, 409, '重复记录要 409，不能静默覆盖');
+
+    const modified = await call('POST', `/drafts/${id}/outcome`, {
+      kind: 'sent',
+      overwrite: true,
+      finalBody:
+        'Hello Ann,\n\nWe checked with the carrier and will update you tomorrow.\n\nBest regards,\nSeed Customer Service',
+    });
+    assert.equal(modified.status, 200);
+    assert.equal(modified.payload.data.outcome.kind, 'modified');
+    assert.ok(modified.payload.data.outcome.similarity < 1);
+    assert.match(modified.payload.data.item.body, /checked with the carrier/);
+  });
+});
+
+test('工单走到 sent 会自动给关联草稿记一次 outcome（只记一次）', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    const draftId = seedDraft(ctx);
+    const ticket = await call('POST', '/queue', {
+      subject: '物流咨询',
+      channel: 'amazon',
+      kind: 'message',
+      idempotencyKey: 'learning-sent-hook',
+    });
+    const ticketId = ticket.payload.data.item.id;
+    await call('PATCH', `/queue/${ticketId}`, { draftId });
+    await call('PATCH', `/queue/${ticketId}`, { status: 'drafted' });
+    await call('PATCH', `/queue/${ticketId}`, { status: 'approved' });
+    await call('PATCH', `/queue/${ticketId}`, { status: 'sending' });
+    const sent = await call('PATCH', `/queue/${ticketId}`, { status: 'sent' });
+    assert.equal(sent.status, 200);
+
+    const draft = await call('GET', `/drafts/${draftId}`);
+    assert.equal(draft.payload.data.item.outcome.kind, 'accepted');
+    assert.equal(draft.payload.data.item.outcome.source, 'ticket_sent');
+    // 再点一次 sent（已经在 sent，不会再触发）；outcome 不能被覆盖。
+    await call('PATCH', `/queue/${ticketId}`, { note: '再记一笔' });
+    const again = await call('GET', `/drafts/${draftId}`);
+    assert.equal(again.payload.data.item.outcome.kind, 'accepted');
+  });
+});
+
+test('学习相关写接口要控制台令牌；改不认识的学习规则返回 404', async () => {
+  await withPlugin(async ({ call }) => {
+    assert.equal((await call('POST', '/learning/run', {}, { withToken: false })).status, 403);
+    assert.equal((await call('POST', '/learning/compact', {}, { withToken: false })).status, 403);
+    assert.equal(
+      (await call('PATCH', '/learning/rules/r_nope', { action: 'adopt' }, { withToken: false })).status,
+      403,
+    );
+    assert.equal((await call('PATCH', '/learning/rules/r_nope', { action: 'adopt' })).status, 404);
+    // 读接口不设防：页面轮询不该每次过鉴权。
+    assert.equal((await call('GET', '/learning/status', undefined, { withToken: false })).status, 200);
+    assert.equal((await call('GET', '/learning/profile', undefined, { withToken: false })).status, 200);
+    assert.equal((await call('GET', '/learning/outcomes', undefined, { withToken: false })).status, 200);
+  });
+});
+
+test('GET /learning/outcomes 逐条结果只给摘要，不带整段正文', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    const id = seedDraft(ctx);
+    await call('POST', `/drafts/${id}/outcome`, { kind: 'sent' });
+    const outcomes = await call('GET', '/learning/outcomes?days=10&limit=20');
+    assert.equal(outcomes.status, 200);
+    assert.ok(Array.isArray(outcomes.payload.data.items));
+    const row = outcomes.payload.data.items.find((item) => item.draftId === id);
+    assert.ok(row, '刚记录的草稿要出现在结果里');
+    assert.equal(row.signal, 'confirmed');
+    assert.equal(row.kind, 'accepted');
+    assert.ok(row.generatedSnippet.length <= 160, '只给摘要，不给整段正文');
+    assert.ok(row.finalSnippet.length <= 160);
+  });
+});
+
 test('队列接口：新建 → 去重 → 查询 → 改状态 → 乐观锁', async () => {
   await withPlugin(async ({ call }) => {
     const empty = await call('GET', '/queue');

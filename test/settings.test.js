@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { mergeSyncSettings } from '../lib/index.js';
+import { mergeLearningSettings, mergeSyncSettings } from '../lib/index.js';
 import {
   DEFAULT_SETTINGS,
   DEFAULT_SYNC_BASE_URL,
@@ -11,6 +11,7 @@ import {
   ensureDataDir,
   isChannelEnabled,
   loadSettings,
+  normalizeLearning,
   normalizeSettings,
   parseArgs,
   parseChannelEnabled,
@@ -264,6 +265,63 @@ test('loadSettings：dataDir 字段把大数据目录指到别处，而设置文
   assert.equal(second.dataDir, path.resolve(other));
 });
 
+test('normalizeLearning：默认值、非法值回落、窗口/半衰期/权重夹紧', () => {
+  assert.deepEqual(normalizeLearning(null), DEFAULT_SETTINGS.learning);
+  // 非法 applyMode / 非法时刻 → 回默认；不要猜。
+  const bad = normalizeLearning({
+    applyMode: 'aggressive',
+    windowDays: 999,
+    schedule: { weekday: 9, time: '25:99', monthlyDay: 99, monthlyTime: 'x' },
+    recencyHalfLifeDays: 0,
+    seasonalWeight: 9,
+  });
+  assert.equal(bad.applyMode, 'safe');
+  assert.equal(bad.windowDays, 30);
+  assert.equal(bad.schedule.weekday, 7);
+  assert.equal(bad.schedule.time, '09:30');
+  assert.equal(bad.schedule.monthlyDay, 28);
+  assert.equal(bad.schedule.monthlyTime, '09:45');
+  assert.equal(bad.recencyHalfLifeDays, 1);
+  assert.equal(bad.seasonalWeight, 0.5);
+  // 合法但需要归一化：9:05 / 0.3 / off
+  const ok = normalizeLearning({
+    enabled: false,
+    applyMode: 'off',
+    windowDays: 14,
+    schedule: { weekday: 3, time: '9:05' },
+    recencyHalfLifeDays: 7,
+    seasonalWeight: 0.3,
+  });
+  assert.equal(ok.enabled, false);
+  assert.equal(ok.applyMode, 'off');
+  assert.equal(ok.windowDays, 14);
+  assert.equal(ok.schedule.weekday, 3);
+  assert.equal(ok.schedule.time, '09:05');
+  assert.equal(ok.recencyHalfLifeDays, 7);
+  assert.equal(ok.seasonalWeight, 0.3);
+  // 只认显式布尔；字符串 "false" 不当成关闭，也不当成开启。
+  assert.equal(normalizeLearning({ enabled: 'false' }).enabled, true);
+});
+
+test('mergeLearningSettings：只改窗口/开关时保留 schedule 与 applyMode', () => {
+  const current = {
+    enabled: true,
+    applyMode: 'review',
+    windowDays: 10,
+    schedule: { weekday: 1, time: '09:30', monthlyDay: 1, monthlyTime: '09:45' },
+    recencyHalfLifeDays: 5,
+    seasonalWeight: 0.25,
+  };
+  const merged = mergeLearningSettings(current, { windowDays: 21, enabled: false });
+  assert.equal(merged.windowDays, 21);
+  assert.equal(merged.enabled, false);
+  assert.equal(merged.applyMode, 'review', '没提交的键不能被清回默认');
+  assert.deepEqual(merged.schedule, current.schedule, 'schedule 不能整块消失');
+  const timed = mergeLearningSettings(current, { schedule: { weekday: 2 } });
+  assert.equal(timed.schedule.weekday, 2);
+  assert.equal(timed.schedule.time, '09:30', 'schedule 只提交一个键时其余保留');
+});
+
 test('ensureDataDir 建好子目录并只补种缺失的出厂剧本', () => {
   const dataDir = tempDir();
   const seedDir = tempDir();
@@ -272,7 +330,7 @@ test('ensureDataDir 建好子目录并只补种缺失的出厂剧本', () => {
 
   const first = ensureDataDir(dataDir, seedDir);
   assert.deepEqual(first.playbooks.map((p) => path.basename(p)), ['tiktok.message.json']);
-  for (const sub of ['drafts', 'playbooks', 'run']) {
+  for (const sub of ['drafts', 'playbooks', 'run', 'learning']) {
     assert.ok(fs.existsSync(path.join(dataDir, sub)), `缺少 ${sub}`);
   }
 

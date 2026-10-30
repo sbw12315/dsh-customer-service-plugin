@@ -73,7 +73,14 @@ test('模块之间只用相对路径互相引用，保证挂任意前缀都能�
 
 test('页面模块都导出 render，外壳按这个契约调用', async () => {
   const dir = path.join(ASSETS, 'js');
-  for (const name of ['page-patrol.js', 'page-stats.js', 'page-queue.js', 'page-settings.js', 'page-agents.js']) {
+  for (const name of [
+    'page-patrol.js',
+    'page-stats.js',
+    'page-queue.js',
+    'page-settings.js',
+    'page-agents.js',
+    'page-learning.js',
+  ]) {
     const text = fs.readFileSync(path.join(dir, name), 'utf8');
     assert.match(text, /export async function render\(/, `${name} 必须导出 render`);
   }
@@ -260,4 +267,119 @@ test('控制台页面里不出现任何绝对地址（必须走相对路径 + <b
     assert.equal(/['"`]\/cs\//.test(text), false, `${name} 里写死了 /cs/ 前缀`);
     assert.equal(/https?:\/\//.test(text), false, `${name} 里有外部地址`);
   }
+});
+
+test('复盘页接进工作台：路由、能力位、render 契约一条不缺', () => {
+  const main = fs.readFileSync(path.join(ASSETS, 'js', 'main.js'), 'utf8');
+  // 路由项与外壳的两级导航对得上：group 决定归属，label 是二级页签名。
+  assert.match(
+    main,
+    /\{ hash: '#\/work\/learning', group: 'work', label: '复盘', load: \(\) => import\('\.\/page-learning\.js'\) \}/,
+    '路由表里必须有 #/work/learning，并且按需加载 page-learning.js',
+  );
+  // 旧后端没有 /learning/* 路由与草稿的 outcome 字段：不给能力位的话，复盘页会整块空着。
+  assert.match(main, /capabilities:\s*\[[^\]]*'learning\.weekly'[^\]]*\]/, '契约里要有每周复盘的能力位');
+
+  const page = fs.readFileSync(path.join(ASSETS, 'js', 'page-learning.js'), 'utf8');
+  // 五条读接口 + 三个写接口：路径写死在这里，服务端改了接口这里必须跟着改。
+  for (const endpoint of [
+    '/learning/status',
+    '/learning/report',
+    '/learning/profile',
+    '/learning/outcomes',
+    '/learning/run',
+    '/learning/compact',
+  ]) {
+    assert.ok(page.includes("'" + endpoint + "'"), '缺接口 ' + endpoint);
+  }
+  assert.match(page, /get\('\/learning\/status'\)/, '状态来自 GET /learning/status');
+  assert.match(page, /get\('\/learning\/report'/, '报告来自 GET /learning/report');
+  assert.match(page, /get\('\/learning\/profile'\)/, '画像来自 GET /learning/profile');
+  assert.match(page, /'\/learning\/outcomes'/, '逐条结果来自 GET /learning/outcomes');
+  assert.match(page, /post\('\/learning\/run'/, '立即复盘走 POST /learning/run');
+  assert.match(page, /post\('\/learning\/compact'/, '立即压缩走 POST /learning/compact');
+  assert.match(page, /patch\('\/learning\/rules\/' \+ encodeURIComponent\(id\)/, '规则动作走 PATCH /learning/rules/:id');
+  for (const action of ["'adopt'", "'dismiss'", "'disable'", "'enable'"]) {
+    assert.ok(page.includes(action), `规则动作缺 ${action}`);
+  }
+  // /learning/report 返回的是 { report, status }：直接把 data 当 report 会画出「全是 —」的一页。
+  assert.match(page, /data\?\.report/, '报告要从 data.report 取，不能把 data 当 report');
+  // 逐条结果的五种信号筛选一个不能少（'all' 在 toQuery 里跳过）。
+  for (const signal of ["'confirmed'", "'proxy'", "'observedEdit'", "'unused'", "'unconfirmed'"]) {
+    assert.ok(page.includes(signal), `信号筛选缺 ${signal}`);
+  }
+  // 缺数据画空态，不崩；没有数字不许拿 0 冒充（用 format.js 的 DASH/num/pct）。
+  assert.match(page, /emptyState\(/, '缺数据要画空态');
+  assert.match(page, /from '\.\/format\.js'/, '数字格式化要用 format.js');
+  assert.match(page, /from '\.\/dom\.js'/, '要用外壳的 DOM 小工具');
+  assert.match(page, /export async function render\(/, 'page-learning.js 必须导出 render');
+  assert.match(page, /ctx\?\.registerRefresh\?\.\(/, '要把 refresh 注册给外壳');
+  // 草稿 id 是「点了复制」，不是跳转（跳转会把没记完的复盘打断）。
+  assert.match(page, /copy\(id\)/, '点逐条结果要复制草稿 id');
+  // 取数一律走 api.js（统一带令牌、超时、信封解包）；这一页不该自己发 fetch。
+  assert.equal(/\bfetch\(/.test(page), false, '这一页不该自己发请求（一律走 api.js）');
+  assert.equal(/innerHTML/.test(page), false, 'page-learning.js 不能写 innerHTML');
+});
+
+test('设置页有「每周复盘与自动学习」：五个控件，保存时带 learning 块', () => {
+  const text = fs.readFileSync(path.join(ASSETS, 'js', 'page-settings.js'), 'utf8');
+  assert.match(text, /function learningCard\(/, '要有「每周复盘与自动学习」卡片');
+  assert.match(text, /card\('每周复盘与自动学习'/, '卡片标题固定');
+  // 状态摘要来自 /learning/status；旧后端拿不到就省略，不拖垮整页。
+  assert.match(text, /get\('\/learning\/status'\)/, '状态摘要来自 GET /learning/status');
+  assert.match(text, /Promise\.allSettled/, '学习状态失败不能拖垮整页设置');
+  // 五个控件：开关 / 档位 / 周几 / 时刻 / 窗口天数。
+  // 控件 id 同时出现在渲染与「保存时按 id 取值」两处，所以直接按字符串查。
+  for (const id of ['learning-enabled', 'learning-apply-mode', 'learning-weekday', 'learning-time', 'learning-window-days']) {
+    assert.ok(text.includes("'" + id + "'"), '缺控件 ' + id);
+  }
+  // 三个套用档位都要能选到（中文标签由页面给，协议值发给服务端）。
+  for (const mode of ["off: '", "review: '", "safe: '"]) {
+    assert.ok(text.includes(mode), `套用档位缺 ${mode}`);
+  }
+  // 周一到周日，值必须是 1..7（与 ISO 周对齐）。
+  assert.match(
+    text,
+    /const WEEKDAY_LABEL = \['周一', '周二', '周三', '周四', '周五', '周六', '周日'\]/,
+    '周几下拉要有周一到周日',
+  );
+  assert.match(text, /min: '7'/, '窗口天数下限 7');
+  assert.match(text, /max: '30'/, '窗口天数上限 30');
+  // 保存 body 带 learning 块；窗口与时刻在浏览器里先校验（服务端非法值会静默退回默认）。
+  assert.match(text, /learning,\s*\n\s*\}\)/, '保存 body 要带 learning 块');
+  assert.match(text, /function learningPatch\(/, '要有 learning 补丁的读取/校验');
+  // 卡片要排在「数据与存储」之后、身份卡之前（学习记忆体也是数据）。
+  const gridOrder = text.slice(text.indexOf('function renderBody()'));
+  assert.ok(
+    gridOrder.indexOf('dataCard(health)') < gridOrder.indexOf('learningCard()')
+      && gridOrder.indexOf('learningCard()') < gridOrder.indexOf('identity,'),
+    '学习卡要排在数据卡之后、身份卡之前',
+  );
+});
+
+test('草稿抽屉能记录发出结果（只记事，不发送）', () => {
+  const text = fs.readFileSync(path.join(ASSETS, 'js', 'page-patrol.js'), 'utf8');
+  // 三种动作 + 「改过发出」的确认按钮。
+  for (const label of ['原样发出', '改过发出', '没用这份', '确认记录']) {
+    assert.ok(text.includes(label), `缺动作 ${label}`);
+  }
+  // 接口只写本地草稿库：POST /drafts/:id/outcome，入参是 sent / unused。
+  assert.match(text, /'\/outcome'/, '记录走 POST /drafts/:id/outcome');
+  assert.match(text, /kind: 'sent'/, '原样/改过发出都传 kind: sent');
+  assert.match(text, /kind: 'unused'/, '没用这份传 kind: unused');
+  assert.match(text, /overwrite: true/, '更正已有记录要带 overwrite: true');
+  // 严禁任何真正的发送动作：这条线只记录结果，发送必须由人在平台上点。
+  assert.equal(/\/send'/.test(text), false, '不能调用任何发送接口');
+  assert.equal(/clickSend|\.click\(\)\s*;?\s*\/\/\s*send/.test(text), false, '不能替人点平台发送按钮');
+  // 列表与详情都要能看出结果；已批准/已填入但没记录的要标「待确认发出」。
+  for (const label of ['原样采用', '修改后采用', '未使用', '待确认发出']) {
+    assert.ok(text.includes(label), `缺徽章文案 ${label}`);
+  }
+  assert.match(text, /function pendingOutcome\(/, '要算「待确认发出」的判据');
+  assert.match(text, /function outcomeBadge\(/, '列表行要有结果徽章');
+  // 学习套用条数要出现在详情里。
+  assert.match(text, /条学习规则/, '详情要显示本次套用了几条学习规则');
+  // 已有 outcome 时先展示结果，更正必须二次确认（window.confirm）。
+  assert.match(text, /更正结果/, '要有「更正」入口');
+  assert.equal(/button\('发送/.test(text), false, '不能出现任何「发送」按钮（发送只能人在平台上点）');
 });

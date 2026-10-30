@@ -2,7 +2,7 @@
 
 一个可以装进任意 DeepSeek Harness 实例的**客服插件**：在 DSH 里提供一个**纯点击操作**的中文客服控制台，不需要会 AI 也能用。
 
-它做四件事：
+它做五件事：
 
 1. **一键巡逻（v0.3.0 新增）** —— 点一次按钮，依次打开账号下**该渠道的全部店铺**
    （Amazon 的「买家与卖家消息服务 · 需要回复」/ TikTok Shop 的客服会话 / 沃尔玛的 Customer
@@ -12,6 +12,9 @@
 2. **调整客服计划** —— 回复规则与话术模板、排班分工、待回复队列（工单池）、生成计划（空闲时段批量预生成草稿）。
 3. **通过紫鸟CLI 操作店铺** —— TikTok Shop / Walmart / Amazon / SHEIN / TEMU 的买家消息、订单与物流查询、评价回复、售后与退款工单。
 4. **通过飞书CLI 回复客服邮件** —— 收件、生成草稿、人工点「发送」才真正发出。
+5. **每周复盘与回复学习（v0.17.0 新增）** —— 每周回看过去 10 天的草稿：哪些被原样采用、哪些被改过、怎么改；
+   把稳定的修改提炼成可审计的回复偏好规则，从下一批草稿开始套用；学习记忆每月压缩，体积与条数都有硬上限。
+   仍然**只生成草稿、不发送**。
 
 **贯穿始终的一条硬规则：草稿先行。** 插件自己只生成草稿，任何渠道真正发出都必须由人在界面上点一次「发送」。
 
@@ -615,6 +618,98 @@ TEMU 渠道**已开启巡逻**，但校准只走到「店判定 + 后台判定 +
 
 ---
 
+## 每周复盘与回复学习（v0.17.0）
+
+每周一次（默认周一 09:30，按 `settings.timezone`）回看**过去 10 天**的草稿：哪些回复被原样采用、哪些被人改过、
+改在什么地方；把稳定的修改提炼成可审计的「回复偏好规则」，从下一批草稿开始套用。默认开启，可在
+「设置 → 每周复盘与自动学习」里一键关闭；关闭后草稿生成完全回到模板，模板文件本身**不会被修改**。
+
+### 先理解一件事：插件不发送，「接受」只能靠信号
+
+插件只把草稿填进浏览器回复框，真正点发送的是人。所以周报不猜「有没有发」，而是按下面的信号分级：
+
+| 信号 | 怎么产生 | 置信度 | 用途 |
+|---|---|---|---|
+| 明确记录「已发出」 | 草稿详情抽屉点「原样发出 / 改过发出」 | 1.0 | 确认采用 / 确认修改 |
+| 工单流转到 sent | 工单详情里人把状态走到 sent | 0.9 | 自动给关联草稿记一次结果 |
+| 已批准 | 草稿详情点「标记已批准」，正文没改 | 0.5 | 推定采用（不计入确认率） |
+| 人工填入回复框 | 草稿详情点「填入…回复框」 | 0.6 | 推定采用 / 修改 |
+| 只在面板改过正文 | 有 edited 时间线，但没记录发出 | 0.4 | 只用于修改方式与候选规则 |
+| 巡逻自动填入 | 巡逻自动把草稿塞进输入框 | 0 | 未确认，**不算采用** |
+
+因此：
+
+- **草稿详情抽屉**新增「记录发出结果（只记事，不发送）」：原样发出、改过发出（可把浏览器里最终发出的文本粘进来）、
+  没用这份。记录后显示「原样采用 / 修改后采用（相似度 82%）」。
+- **工单页**把状态走到 sent 时，服务端自动找关联草稿记录一次；不要求所有人改工作习惯。
+- 周报同时给**确认采用率**（只算明确确认）与**观察修改率**（只算观察到人工改动的样本），
+  并把没有信号的一律标「未确认」。覆盖率低时会标黄，提示「现在学到的规则会保持候选，不会硬套」。
+
+### 周报里有什么
+
+控制台 → **工作台 · 复盘**：
+
+- 本期窗口、确认样本、确认采用率、观察修改率、未确认率、记忆体大小；
+- 按意图拆分的表格（样本、确认采用/修改、观察修改、中位长度变化、修改标签、被删/被加的通用短语）；
+- 逐条结果（全部/确认/推定/仅修改/未使用/未确认），每条带草稿 id、店铺、买家、意图、相似度、标签；
+- 修改方式：全局标签统计与 top 短语；候选规则旁边可以直接「采纳 / 忽略」；
+- 学习规则列表（支持度、强支持度、应用/回退次数、最近使用），可停用/启用；
+- 记忆体面板：当前字节/上限、规则/报告/同期桶数量、上次压缩前后、立即压缩。
+
+### 规则怎么学、怎么套
+
+- 服务端对「模板基线 `generatedBody`」和「最终正文」做确定性 diff（不接 LLM），标签包括
+  `shorter / longer / drop_paragraph / add_paragraph / replace_sentence / change_greeting /
+  change_signature / remove_promise / add_apology / add_photo_request / remove_address_block /
+  add_time_commitment / heavy_rewrite` 等；相似度低于 0.45 的「大改」只计统计，不提炼规则。
+- 只学**通用英文句**：含数字、邮箱、链接、中文、地址/订单号、问候/署名的行一律不进规则。这样学习记忆里
+  不会出现买家姓名、地址、订单号。
+- 规则分 `drop`（删掉完全匹配的段落/句）、`replace`（把 from 换成 to）、`insert`（在 anchor 段后插入）。
+  自动启用只限 drop/replace，且要「强支持度 ≥ 3.0、至少 2 份不同草稿、置信度 ≥ 0.65」——
+  按这个口径，约 **4 条独立的确认修改**才会自动启用（3 条先到候选）；insert 必须人工采纳。
+  阈值在 `lib/learning/profile.js` 常量里，不进 settings，保证每台机器同一套口径。
+- 生成时 patrol 在 builder 之后统一套用（`lib/learning.apply`）：每份草稿最多 4 条，不删首段/末段，
+  删后至少 120 字、2 段，总长度变化 ≤ 40%，规则含数字/链接/中文不套用；失败只记日志并返回原文。
+  草稿上会记 `learned = { profileVersion, ruleIds }`，详情里能看到「本次套用了 N 条学习规则」。
+- 闭环：下次复盘会看规则套用后有没有被人改回去；被改回的规则 support 扣减，连续回退会降为候选或退役。
+  人工采纳的规则不会被自动删，只降 support 并在页面上标黄。
+- 只影响之后新生成、或允许重新生成的草稿；已经人工改过/已填入的草稿正文继续受现有保护，不会被覆盖。
+
+### 权重：越新越大，去年同期占一小份
+
+- 新近度：`w = 0.5 ^ (ageDays / halfLifeDays)`，默认半衰期 5 天 —— 窗口内最新样本的权重是 10 天前的 4 倍。
+- 去年同期：每月压缩会把周报的逐日聚合折叠进 `seasonal.json`（按 ISO 年/周/意图）。周复盘把当前 10 天窗口
+  整体平移一年，按 ISO 周查去年桶；去年贡献最多为本期权重的 25%（合并后约 20%），不会反客为主。
+- 系统运行不足一年时没有同期数据，周报会明确写「去年同期暂无数据」；旧规则仍留在 profile 里持续生效/衰减。
+
+### 记忆体：有上限，每月压缩
+
+学习记忆独立于草稿库，全部在 `<dataDir>/learning/`：
+
+```
+learning/profile.json      规则（active / candidate / disabled / retired）与 profileVersion
+learning/state.json        上次周复盘/压缩、已处理草稿指纹、lastError、运行计数
+learning/weeks/*.json      最近 12 份周报（单份上限 48KB）
+learning/seasonal.json     去年同期聚合（最多 3 个 ISO 年）
+```
+
+上限（代码常量，状态接口可见）：profile 256KB、学习目录总计 1MB、seasonal 192KB、周报 12 份、
+active 规则 80 条（每意图 8 条）、candidate 30 条、retired 20 条、seen 指纹 1500 条/180 天（条数上限优先，天数只控制陈旧指纹）。
+
+每月 1 日 09:45 自动压缩一次：规则 support 衰减、弱规则/高回退规则退役、同规则去重合并、
+把已过月的周报折叠进 seasonal、清理老 seen、体积超限时按「示例 → 老周报 → 老 seasonal 年份 → 最低分规则」
+的顺序裁剪。复盘页能看到压缩前后大小，也可以手动「立即压缩」。
+
+### 边界
+
+- 不自动发送，也不自动点平台发送按钮；「已发出」永远是人告诉插件的事实。
+- 浏览器里改了再发、又没有在插件里记录/粘贴最终文本的，插件看不到，周报标「未确认」。
+- 规则是精确匹配的通用句偏好，不会学语气、也不会生成全新措辞；新增句只能人工采纳后插入。
+- 多操作员共用一台机器时风格可能互相抵消；阈值/回退机制会抑制噪声，但 v0.17.0 不做按人分桶。
+- 草稿库本身仍按现有策略增长（5000 条告警），本期不自动删草稿；学习记忆是另一套有上限的存储。
+
+---
+
 ## 安装
 
 插件是标准 npm 包 + DSH bundle patch，**没有任何 `@deepseek-ai/*` 运行时依赖**，也不需要 `config:` 配置，所以同一个包在任何 DSH 实例上都能原样安装。
@@ -674,6 +769,7 @@ npm pack            # 产出 dsh-customer-service-plugin-0.2.0.tgz
 | 飞书CLI 路径 | 同上 |
 | **CLI 附加参数** | 前置到该 CLI 的每次调用之前。飞书换身份就靠它：`--profile <profile 名>` |
 | 时区 | 生成窗口按此时区解释，默认 `Asia/Shanghai` |
+| **每周复盘与自动学习** | 开关、套用档位（off / review / safe）、周几/时间、10 天窗口；默认开启、safe。关掉后生成完全回到模板 |
 
 ### 用别的飞书身份（profile）
 
@@ -717,7 +813,9 @@ settings.json :  $DSH_CS_DIR                       （若设置）
 /cs/#/work/patrol   工作台 · 巡逻   一键巡逻全部 Amazon 店铺 + 草稿库（看/改/复制/填入回复框）
 /cs/#/work/queue    工作台 · 队列   待处理工单：筛选、新建、详情、状态流转
 /cs/#/work/stats    工作台 · 统计   业务指标（工单）+ 运行指标（CLI / 体检）
-/cs/#/settings      设置            体检四卡 + CLI 路径与附加参数 + 数据目录 + SLA / 审计保留
+/cs/#/work/agents   工作台 · 客服用量  按客服/设备的用量与动作（平台汇总）
+/cs/#/work/learning 工作台 · 复盘   每周复盘：采用/修改、逐条结果、学习规则、记忆体压缩
+/cs/#/settings      设置            体检四卡 + CLI 路径与附加参数 + 数据目录 + SLA / 审计 + 每周复盘
 ```
 
 「设置」承载配置，「工作台」承载日常操作。飞书邮件同步、规则引擎、草稿生成落地后，
@@ -794,6 +892,7 @@ settings.json :  $DSH_CS_DIR                       （若设置）
 | GET/PATCH | `/cs/api/drafts/:id` | 单条草稿详情 / 改正文、改状态（带 `rev` 乐观锁） |
 | POST | `/cs/api/drafts/:id/fill` | **人工触发**：把草稿文本填进**该草稿所属平台**的回复框（不发送；按 platform 分派到 Amazon / TikTok / 沃尔玛 适配器） |
 | POST | `/cs/api/drafts/:id/mail-draft` | **人工触发**：在飞书里建一封回复草稿（不发送，仅飞书邮件草稿） |
+| POST | `/cs/api/drafts/:id/outcome` | **只记事、不发送**：记录「原样发出 / 改过发出 / 没用这份」，服务端自动判定 accepted/modified；重复记录 409，`overwrite:true` 可更正 |
 
 写操作一律校验 `x-cs-token`；状态跃迁非法返回 400 并带上允许的下一状态，乐观锁冲突返回 409。
 
@@ -809,6 +908,20 @@ settings.json :  $DSH_CS_DIR                       （若设置）
 
 注意 `/cs/api/agents` 不是本地统计：本机口径看 `/cs/api/stats`，平台口径看这条。
 
+### 每周复盘与回复学习相关（v0.17.0 新增）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/cs/api/learning/status` | 开关/档位/运行中、上次/下次周复盘、上次/下次压缩、记忆体大小与条数、数据覆盖、最近错误 |
+| GET | `/cs/api/learning/report?week=latest\|YYYY-Www` | 周报；没有数据时 200 + `report:null`（页面画空态） |
+| GET | `/cs/api/learning/profile` | 学习规则（active/candidate/disabled/retired）与上限 |
+| GET | `/cs/api/learning/outcomes?days=10&signal=all&limit=50` | 逐条结果（摘要，最多 160 字，不带整段正文） |
+| POST | `/cs/api/learning/run` | 立即复盘；可选 `windowDays`（7–90）做一次性回补 |
+| POST | `/cs/api/learning/compact` | 立即压缩学习记忆；返回压缩前后计数/体积 |
+| PATCH | `/cs/api/learning/rules/:id` | `{action: adopt / disable / enable / dismiss}` |
+
+写接口同样校验 `x-cs-token`；学习接口的响应里不出现草稿正文（`/learning/outcomes` 只给截断摘要）。
+
 ## 数据文件
 
 ```
@@ -819,10 +932,15 @@ settings.json :  $DSH_CS_DIR                       （若设置）
 <dataDir>/run/patrol-last.json 最近一次巡逻的摘要（不含草稿正文）
 <dataDir>/audit/YYYY-MM-DD.jsonl  活动审计（按天分片，超过保留期自动清理）
 <dataDir>/playbooks/*.json     平台剧本模板（出厂：Amazon / TikTok / Walmart）
+<dataDir>/learning/profile.json  学习规则（有上限）
+<dataDir>/learning/state.json    上次复盘/压缩、已处理草稿指纹、lastError
+<dataDir>/learning/weeks/*.json  最近 12 份周报
+<dataDir>/learning/seasonal.json 去年同期聚合（最多 3 个 ISO 年）
 ```
 
 审计只写元数据（事件类型、CLI 名、成功与否、耗时、错误类型），**不写邮件正文、
-不写收件人、不写任何 token**；测试里有显式断言。
+不写收件人、不写任何 token**；测试里有显式断言。学习记忆只存聚合数字和通用短语，
+不存买家姓名、地址、订单号或整段正文（`/learning/outcomes` 的摘要只用于界面展示）。
 
 同步专用的文件（只有开启上报后才出现）：
 
@@ -933,6 +1051,9 @@ lib/reply-tiktok.js   TikTok 草稿生成：复用亚马逊的意图体系，但
 lib/reply-walmart.js  沃尔玛草稿生成：15 位订单号口径；退货/退款**只承接不断言**（人工核实后才发）
 lib/ziniao.js         紫鸟CLI 调用封装：定位缓存、附加参数、{ok,data} 信封解包
 lib/stats.js          统计口径（业务组 + 运行组，服务端统一算）
+lib/learning.js       每周复盘/每月压缩编排：窗口、权重、去年同期、调度、规则生命周期
+lib/learning/diff.js  回复 diff 纯函数：归一化、段落/句子 diff、相似度、标签、通用短语过滤
+lib/learning/profile.js 学习规则存储：套用护栏、上限裁剪、月度衰减/去重
 lib/store/audit.js    活动审计：按天分片、窗口读取、保留期清理
 lib/store/queue.js    工单队列：单文档、原子写、状态机、rev 乐观锁
 lib/store/drafts.js   草稿库：单文档、原子写、caseId 去重、纯文本副本
@@ -944,7 +1065,7 @@ lib/settings.js       设置读写（原子写）与数据目录骨架
 lib/paths.js          $DSH_HOME / profile 推导，零本机绝对路径
 assets/index.html     两级导航骨架
 assets/app.css        设计令牌 + 全部组件（按钮/徽章/开关/表格/抽屉/KPI/图表，明暗两套）
-assets/js/*.js        控制台前端：原生 ESM，零构建（main/dom/api/format + 四个页面）
+assets/js/*.js        控制台前端：原生 ESM，零构建（main/dom/api/format + 巡逻/队列/统计/用量/复盘/设置页面）
 assets/playbooks/     出厂平台剧本模板（Amazon / TikTok / Walmart）
 scripts/*.mjs         不依赖 DSH 的自检与实跑脚本（见「开发」）
 test/                 node:test，零外部依赖
@@ -956,7 +1077,7 @@ test/                 node:test，零外部依赖
 
 ```sh
 cd packages/dsh-customer-service-plugin
-npm test                          # node --test，525 项，零依赖
+npm test                          # node --test，零依赖（v0.17.0 已 700+ 项，以实际输出为准）
 node scripts/smoke-cli.mjs        # 不依赖 DSH，直接打真实 CLI，验证定位/调用/解析链路
 node scripts/smoke-patrol.mjs --list          # 列账号下可巡逻的 Amazon 店铺
 node scripts/smoke-patrol.mjs --list-all      # 全量店铺（含非亚马逊，说明为什么不被巡逻）
@@ -1217,6 +1338,12 @@ Host 半就是 `lib/index.js`，Client 半就是手写的 `lib/client.js`
   邮箱渠道 / 已停用渠道 / 扫描失败 / 全账号 0 家 / 有停用店 这五种情况**一律不收起**。
   收起只影响显示，**不影响巡逻目标**；偏好存 `localStorage`（`cs.patrol.showEmptyChannels`），
   不进 settings。用例：`test/platform-summary.test.js` + `test/assets.test.js` 接线锁。
+- **v0.17.0：每周复盘与回复学习** —— 草稿库新增 `generatedBody`（模板基线）与 `outcome`（发出结果），
+  草稿详情可记录「原样发出 / 改过发出 / 没用这份」，工单走到 sent 也会自动记一次；新增 `lib/learning/*`
+  做确定性 diff、10 天窗口、新近度权重（半衰期 5 天）、去年同期（最多 25%）、规则阈值/套用护栏、
+  每月压缩与体积上限；新增 `/#/work/learning` 复盘页与设置页学习卡；`/meta` 增加 `learning.weekly`
+  能力位，`/health` 增加 learning 摘要。模板文件 `lib/reply*.js` 不改，规则只在巡逻生成后套用。
+  仍然**只生成草稿、不发送**。
 - 仍未做：点击式校准模式（页面上点选回填）；沃尔玛会话级深链**实测不存在**，恒不编链接；
   TEMU 的会话工作台入口与会话行 / 正文选择器（见「第六个渠道」的接入清单）。
 - Phase 4：订单与物流查询、评价回复、售后与退款工单。
@@ -1225,6 +1352,8 @@ Host 半就是 `lib/index.js`，Client 半就是手写的 `lib/client.js`
 ### 已知边界（v0.3.0）
 
 - 巡逻只覆盖**读取 + 生成草稿**；发送与「填入回复框」都只走人工触发。
+- **v0.17.0 学习信号有边界**：插件看不到平台发送动作；浏览器里改了再发、又没有在插件里记录/粘贴最终文本的，
+  复盘只能标「未确认」。周报同时给确认采用率与观察修改率，不把自动填入算成采用。
 - 单店铺的页面脚本依赖 Amazon 现网 DOM（`.case-list-items` / `.case-message-view` / `.message-component`）。
   Amazon 改版会让它失效 —— 失效表现是「收件箱没有加载出来」被记成该店失败，而不是静默漏掉。
 - **店铺未登录会被单独识别**：亚马逊会把收件箱跳到 `/ap/signin`，巡逻据此报

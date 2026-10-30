@@ -261,3 +261,330 @@ test('remove：删掉之后同一个 caseId 能重新生成，而不是被判成
   assert.equal(again.created, true, '删掉就该能重建');
   assert.notEqual(again.item.id, first.id);
 });
+
+/* ── v0.17.0 复盘/学习字段 ───────────────────────────────────────────────────
+ * 周复盘要回答三个问题：模板原文和人改后的正文差在哪、这条草稿被谁用了、
+ * 最后发出去的是什么。为此草稿库要留下「生成时不变量」与「发出结果」两份数据。
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+/** 把一批 v0.16.x 格式的老草稿直接写进 drafts.json，模拟升级前的库。 */
+function writeLegacyDoc(dir, items) {
+  fs.writeFileSync(
+    path.join(dir, 'drafts.json'),
+    JSON.stringify({ version: 1, rev: items.length, items }, null, 2),
+    'utf8',
+  );
+}
+
+test('迁移：老草稿缺的新字段就地补默认值，且读操作不落盘', () => {
+  const { store, dir } = makeStore();
+  writeLegacyDoc(dir, [
+    {
+      id: 'd_old',
+      dedupeKey: 'amazon:case:legacy-1',
+      caseId: 'legacy-1',
+      createdAt: '2026-09-01T00:00:00.000Z',
+      updatedAt: '2026-09-01T00:00:00.000Z',
+      platform: 'amazon',
+      storeId: 's1',
+      storeName: 'Amazon-Old',
+      buyer: 'old',
+      intent: 'inquiry',
+      status: 'draft',
+      body: '老草稿正文',
+      runId: 'p_old',
+      timeline: [{ at: '2026-09-01T00:00:00.000Z', action: 'created', detail: '巡逻 p_old 生成' }],
+    },
+  ]);
+
+  const item = store.get('d_old');
+  assert.equal(item.generatedBody, '老草稿正文', '旧正文是唯一能拿到的基线');
+  assert.equal(item.generatedAt, '2026-09-01T00:00:00.000Z', '基线时间回填成创建时间');
+  assert.equal(item.generatedRunId, 'p_old', '老记录的 runId 就是生成它的那一次');
+  assert.equal(item.generatedSource, 'legacy', '老基线不可全信，标记 legacy');
+  assert.equal(item.learned, null);
+  assert.equal(item.filledBy, null);
+  assert.equal(item.filledAt, null);
+  assert.equal(item.outcome, null);
+
+  // load() 只补内存，不能顺手写盘（否则列表页轮询会一直顶 rev，乐观锁全乱）。
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'drafts.json'), 'utf8'));
+  assert.equal(raw.items[0].generatedBody, undefined, '读操作不该把迁移写回磁盘');
+  assert.equal(raw.rev, 1);
+  assert.equal(store.rev, 1);
+
+  // runId 缺失的老记录，generatedRunId 补 null。
+  writeLegacyDoc(dir, [
+    { id: 'd_old2', body: 'x', createdAt: '2026-09-02T00:00:00.000Z', status: 'draft', timeline: [] },
+  ]);
+  store.invalidate();
+  assert.equal(store.get('d_old2').generatedRunId, null);
+  assert.equal(store.get('d_old2').generatedSource, 'legacy');
+});
+
+test('upsert：新建草稿带上 generated*/learned/filled*/outcome 默认值', () => {
+  const { store } = makeStore();
+  const base = sample({ runId: 'p_gen', generatedRunId: 'p_gen', generatedSource: 'template' });
+  const { item } = store.upsert(base);
+  assert.equal(item.generatedBody, base.body, '没人工改过时基线=正文');
+  assert.equal(item.generatedAt, '2026-10-06T02:00:00.000Z');
+  assert.equal(item.generatedRunId, 'p_gen');
+  assert.equal(item.generatedSource, 'template');
+  assert.equal(item.learned, null);
+  assert.equal(item.filledBy, null);
+  assert.equal(item.filledAt, null);
+  assert.equal(item.outcome, null);
+
+  // generatedBody 可以与正文不同（调用方明确给了模板基线）。
+  const override = store.upsert(sample({ caseId: 'g2', body: '正文A', generatedBody: '模板基线B' })).item;
+  assert.equal(override.body, '正文A');
+  assert.equal(override.generatedBody, '模板基线B');
+
+  // 历史导入的草稿标 legacy。
+  const legacy = store.upsert(sample({ caseId: 'g3', generatedSource: 'legacy' })).item;
+  assert.equal(legacy.generatedSource, 'legacy');
+});
+
+test('upsert：learned 只认合法形状，ruleIds 最多 8 条', () => {
+  const { store } = makeStore();
+  const { item } = store.upsert(
+    sample({
+      caseId: 'learn-1',
+      learned: {
+        profileVersion: 'v3', // 字符串不认
+        ruleIds: [' r1 ', '', 7, 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9'],
+      },
+    }),
+  );
+  assert.equal(item.learned.profileVersion, null);
+  assert.deepEqual(item.learned.ruleIds, ['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8']);
+
+  const valid = store.upsert(sample({ caseId: 'learn-2', learned: { profileVersion: 4, ruleIds: ['tone'] } })).item;
+  assert.deepEqual(valid.learned, { profileVersion: 4, ruleIds: ['tone'] });
+
+  // 传垃圾值 = 这次没套用任何规则。
+  const junk = store.upsert(sample({ caseId: 'learn-3', learned: 'oops' })).item;
+  assert.equal(junk.learned, null);
+});
+
+test('upsert：没被人动过的草稿重新生成时，正文与基线一起刷新', () => {
+  const { store, tick } = makeStore();
+  const first = store.upsert(sample({ body: 'v1 模板', generatedRunId: 'p_1' })).item;
+  tick();
+  const second = store.upsert(
+    sample({
+      body: 'v2 套用学习',
+      generatedBody: 'v2 套用学习',
+      generatedRunId: 'p_2',
+      learned: { profileVersion: 2, ruleIds: ['r9'] },
+    }),
+  );
+  assert.equal(second.created, false);
+  assert.equal(second.preserved, false);
+  const item = store.get(first.id);
+  assert.equal(item.body, 'v2 套用学习');
+  assert.equal(item.generatedBody, 'v2 套用学习', '基线跟着刷新');
+  assert.equal(item.generatedAt, '2026-10-06T02:00:01.000Z');
+  assert.equal(item.generatedRunId, 'p_2');
+  assert.equal(item.generatedSource, 'template');
+  assert.deepEqual(item.learned, { profileVersion: 2, ruleIds: ['r9'] });
+});
+
+test('upsert：人工改过的草稿重新生成时，generatedBody/learned 保持不动', () => {
+  const { store, tick } = makeStore();
+  const { item } = store.upsert(
+    sample({ body: '模板原文', generatedRunId: 'p_1', learned: { profileVersion: 1, ruleIds: ['r1'] } }),
+  );
+  store.patch(item.id, { body: '人工改后的正文' });
+  tick();
+  const rerun = store.upsert(
+    sample({ body: '巡逻新版本', generatedRunId: 'p_2', learned: { profileVersion: 2, ruleIds: ['r2'] } }),
+  );
+  assert.equal(rerun.preserved, true);
+  const current = store.get(item.id);
+  assert.equal(current.body, '人工改后的正文', '正文保留人工版');
+  assert.equal(current.generatedBody, '模板原文', '基线不能被巡逻刷新');
+  assert.deepEqual(current.learned, { profileVersion: 1, ruleIds: ['r1'] }, '学习套用记录也保持第一次生成时的');
+  assert.equal(current.generatedRunId, 'p_1');
+});
+
+test('patch：filledBy 只接受 auto/manual，并记 filledAt（不写 timeline）', () => {
+  const { store, tick } = makeStore();
+  const { item } = store.upsert(sample());
+  const before = item.timeline.at(-1).action;
+  tick();
+  const manual = store.patch(item.id, { filledBy: 'manual' });
+  assert.equal(manual.filledBy, 'manual');
+  assert.equal(manual.filledAt, '2026-10-06T02:00:01.000Z');
+  assert.equal(manual.timeline.at(-1).action, before, 'filledBy 不进 timeline，别打乱「最后一条动作」');
+  assert.equal(store.rev, 2, '改了字段要落盘');
+
+  // 非法值静默忽略：可选元数据传错不该让整次 patch 失败。
+  const ignored = store.patch(item.id, { filledBy: 'robot' });
+  assert.equal(ignored.filledBy, 'manual');
+  assert.equal(store.rev, 2, '非法值等于没改，不落盘');
+
+  const auto = store.patch(item.id, { filledBy: 'auto' });
+  assert.equal(auto.filledBy, 'auto');
+});
+
+test('patch：不接受客户端直接改 outcome', () => {
+  const { store } = makeStore();
+  const { item } = store.upsert(sample());
+  let error = null;
+  try {
+    store.patch(item.id, { outcome: { kind: 'accepted' } });
+  } catch (cause) {
+    error = cause;
+  }
+  assert.ok(error instanceof DraftError);
+  assert.equal(error.status, 400);
+  assert.equal(store.get(item.id).outcome, null);
+  assert.equal(store.rev, 1, '被拒绝的调用不该落盘');
+});
+
+test('recordOutcome：accepted 记录结果与最终文本指纹，不改正文', () => {
+  const { store, dir, tick } = makeStore();
+  const { item } = store.upsert(sample({ body: '模板正文' }));
+  tick();
+  const recorded = store.recordOutcome(item.id, {
+    outcome: { kind: 'accepted', source: 'manual', confidence: 0.9, similarity: 1, tags: ['replacement', 'tone'] },
+  });
+  assert.equal(recorded.outcome.kind, 'accepted');
+  assert.equal(recorded.outcome.at, '2026-10-06T02:00:01.000Z');
+  assert.equal(recorded.outcome.source, 'manual');
+  assert.equal(recorded.outcome.confidence, 0.9);
+  assert.equal(recorded.outcome.similarity, 1);
+  assert.equal(recorded.outcome.lengthBefore, '模板正文'.length);
+  assert.equal(recorded.outcome.lengthAfter, '模板正文'.length);
+  assert.match(recorded.outcome.finalHash, /^[0-9a-f]{40}$/, '没给哈希时用最终正文算一个');
+  assert.deepEqual(recorded.outcome.tags, ['replacement', 'tone']);
+  assert.deepEqual(recorded.outcome.removed, []);
+  assert.deepEqual(recorded.outcome.added, []);
+  assert.equal(recorded.body, '模板正文', 'accepted = 没改正文');
+  assert.equal(recorded.timeline.at(-1).action, 'outcome');
+  assert.match(recorded.timeline.at(-1).detail, /记录发出结果：accepted/);
+
+  // 必须落盘：换一个实例读同一目录也能看到结果。
+  const reopened = createDraftStore({ dir, logger: silent });
+  assert.equal(reopened.get(item.id).outcome.kind, 'accepted');
+});
+
+test('recordOutcome：modified 用最终发出文本更新正文，并记 sent 时间线', () => {
+  const { store, dir, tick } = makeStore();
+  const { item } = store.upsert(sample({ body: '模板正文' }));
+  tick();
+  const recorded = store.recordOutcome(item.id, {
+    body: '人工最终发出的正文',
+    outcome: { kind: 'modified', removed: ['原句'], added: ['新句'], similarity: 0.6 },
+  });
+  assert.equal(recorded.body, '人工最终发出的正文');
+  assert.equal(recorded.outcome.lengthBefore, '模板正文'.length);
+  assert.equal(recorded.outcome.lengthAfter, '人工最终发出的正文'.length);
+  assert.deepEqual(recorded.outcome.removed, ['原句']);
+  assert.deepEqual(recorded.outcome.added, ['新句']);
+  const actions = recorded.timeline.map((entry) => entry.action);
+  assert.deepEqual(actions.slice(-2), ['sent', 'outcome']);
+  assert.equal(recorded.generatedBody, '模板正文', '人工改动前的基线不变，复盘才有 diff 可做');
+  assert.match(fs.readFileSync(path.join(dir, item.id + '.txt'), 'utf8'), /人工最终发出的正文/);
+});
+
+test('recordOutcome：unused 只记录结果；body 与草稿相同不产生 sent 记录', () => {
+  const { store, tick } = makeStore();
+  const { item } = store.upsert(sample({ body: '模板正文' }));
+  tick();
+  const recorded = store.recordOutcome(item.id, { body: '模板正文', outcome: { kind: 'unused' } });
+  assert.equal(recorded.outcome.kind, 'unused');
+  assert.equal(recorded.body, '模板正文');
+  assert.equal(recorded.timeline.some((entry) => entry.action === 'sent'), false);
+  assert.equal(recorded.timeline.at(-1).action, 'outcome');
+});
+
+test('recordOutcome：已记录过的默认 409，overwrite=true 才能覆盖', () => {
+  const { store } = makeStore();
+  const { item } = store.upsert(sample());
+  store.recordOutcome(item.id, { outcome: { kind: 'accepted' } });
+  let error = null;
+  try {
+    store.recordOutcome(item.id, { outcome: { kind: 'modified' } });
+  } catch (cause) {
+    error = cause;
+  }
+  assert.ok(error instanceof DraftError);
+  assert.equal(error.status, 409);
+  assert.match(error.message, /已记录过发出结果/);
+  assert.equal(store.get(item.id).outcome.kind, 'accepted', '重复提交不能悄悄改掉已有结果');
+
+  const overwritten = store.recordOutcome(item.id, { outcome: { kind: 'modified' } }, { overwrite: true });
+  assert.equal(overwritten.outcome.kind, 'modified');
+
+  let notFound = null;
+  try {
+    store.recordOutcome('d_nope', { outcome: { kind: 'accepted' } });
+  } catch (cause) {
+    notFound = cause;
+  }
+  assert.equal(notFound.status, 404);
+});
+
+test('recordOutcome：kind 非法 400；数组截断、数字只认有限数、source/哈希截断', () => {
+  const { store } = makeStore();
+  const { item } = store.upsert(sample({ body: '模板正文' }));
+  assert.throws(
+    () => store.recordOutcome(item.id, { outcome: { kind: 'sent' } }),
+    (error) => error instanceof DraftError && error.status === 400,
+  );
+  assert.equal(store.get(item.id).outcome, null, '非法 kind 不能落盘');
+
+  const long = 'x'.repeat(500);
+  const recorded = store.recordOutcome(item.id, {
+    outcome: {
+      kind: 'modified',
+      source: 's'.repeat(100),
+      confidence: Number.NaN,
+      similarity: Number.POSITIVE_INFINITY,
+      lengthBefore: 'oops',
+      lengthAfter: 12.5,
+      tags: Array.from({ length: 20 }, (_, index) => 'tag' + index),
+      removed: Array.from({ length: 8 }, (_, index) => 'r' + index),
+      added: [long, '', 42, 'ok'],
+      finalHash: 'h'.repeat(200),
+    },
+  });
+  assert.equal(recorded.outcome.confidence, 0, 'NaN 不是有限数');
+  assert.equal(recorded.outcome.similarity, 0, 'Infinity 不是有限数');
+  assert.equal(recorded.outcome.lengthBefore, '模板正文'.length, '非数字退回默认长度');
+  assert.equal(recorded.outcome.lengthAfter, 12.5);
+  assert.equal(recorded.outcome.source.length, 64);
+  assert.equal(recorded.outcome.tags.length, 12);
+  assert.equal(recorded.outcome.removed.length, 5);
+  assert.equal(recorded.outcome.added.length, 2);
+  assert.equal(recorded.outcome.added[0], long.slice(0, 400));
+  assert.equal(recorded.outcome.finalHash.length, 128);
+});
+
+test('counts：byOutcome 与 pendingOutcome 给出「发了没回填」的清单口径', () => {
+  const { store } = makeStore();
+  const accepted = store.upsert(sample({ caseId: 'a' })).item;
+  const modified = store.upsert(sample({ caseId: 'b' })).item;
+  const unused = store.upsert(sample({ caseId: 'c' })).item;
+  const approved = store.upsert(sample({ caseId: 'd' })).item;
+  const manualFilled = store.upsert(sample({ caseId: 'e' })).item;
+  const autoFilled = store.upsert(sample({ caseId: 'f' })).item;
+  const editedDraft = store.upsert(sample({ caseId: 'g' })).item;
+  const editedFilled = store.upsert(sample({ caseId: 'h' })).item;
+
+  store.recordOutcome(accepted.id, { outcome: { kind: 'accepted' } });
+  store.recordOutcome(modified.id, { outcome: { kind: 'modified' } });
+  store.recordOutcome(unused.id, { outcome: { kind: 'unused' } });
+  store.patch(approved.id, { status: 'approved' });
+  store.patch(manualFilled.id, { status: 'filled', filledBy: 'manual' });
+  store.patch(autoFilled.id, { status: 'filled', filledBy: 'auto' });
+  store.patch(editedDraft.id, { body: '人工改但还没批准' }); // draft 状态，不算待回填
+  store.patch(editedFilled.id, { body: '人工改过的' });
+  store.patch(editedFilled.id, { status: 'filled' }); // filled + edited，算待回填
+
+  const counts = store.counts();
+  assert.deepEqual(counts.byOutcome, { accepted: 1, modified: 1, unused: 1, none: 5 });
+  assert.equal(counts.pendingOutcome, 3, '已批准 / 人工填过 / 人工改完又填入的才算待回填');
+});

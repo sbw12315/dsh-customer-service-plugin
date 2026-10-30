@@ -95,6 +95,7 @@ const stats = await probe('/cs/api/stats?days=7');
 const queue = await probe('/cs/api/queue?limit=1');
 const patrol = await probe('/cs/api/patrol');
 const drafts = await probe('/cs/api/drafts?limit=1');
+const learningStatus = await probe('/cs/api/learning/status');
 let metaOk = false;
 let statsOk = false;
 let queueOk = false;
@@ -104,6 +105,8 @@ let patrolStores = null;
 let autoOk = false;
 let draftsOk = false;
 let draftsTotal = null;
+let learningOk = false;
+let learningMemory = null;
 try {
   const data = JSON.parse(meta.text).data;
   // 逐个渠道点名，而不是数字数：数数会在「加了渠道」那天直接变成假警报
@@ -113,7 +116,8 @@ try {
     Array.isArray(channels) &&
     ['mail', 'amazon', 'tiktok', 'walmart', 'shein', 'temu'].every((id) => channels.includes(id)) &&
     Boolean(data?.drafts?.statuses) &&
-    Boolean(data?.patrol?.defaults);
+    Boolean(data?.patrol?.defaults) &&
+    Boolean(data?.dimensions?.learning);
 } catch {
   metaOk = false;
 }
@@ -149,6 +153,17 @@ try {
 } catch {
   draftsOk = false;
 }
+try {
+  const parsed = JSON.parse(learningStatus.text);
+  learningOk =
+    typeof parsed.data?.enabled === 'boolean' &&
+    typeof parsed.data?.applyMode === 'string' &&
+    Boolean(parsed.data?.memory) &&
+    typeof parsed.data?.memory?.bytes === 'number';
+  learningMemory = parsed.data?.memory ?? null;
+} catch {
+  learningOk = false;
+}
 line(metaOk, 'GET /api/meta 可用（含草稿与巡逻维度）', metaOk ? '' : '旧模块没有这些字段 → 需要重启 DSH');
 line(statsOk, 'GET /api/stats 可用');
 line(queueOk, 'GET /api/queue 可用', queueOk ? `现有 ${queueTotal} 条工单` : '');
@@ -163,6 +178,13 @@ try {
 }
 line(registered.length > 0, '巡逻渠道已注册', registered.join('、') || '—');
 line(draftsOk, 'GET /api/drafts 可用（草稿库）', draftsOk ? `现有 ${draftsTotal} 条草稿` : '重启 DSH 后可用');
+line(
+  learningOk,
+  'GET /api/learning/status 可用（每周复盘）',
+  learningOk
+    ? `记忆体 ${Math.round((learningMemory?.bytes ?? 0) / 1024)} KB / 上限 ${Math.round((learningMemory?.capBytes ?? 0) / 1024)} KB`
+    : '旧模块没有这条路由 → 需要重启 DSH',
+);
 line(
   autoOk,
   '定时巡检是「每个平台一份」这一版',
@@ -218,6 +240,8 @@ try {
   agentsOk = false;
 }
 contractLine(agentsOk, 'GET /api/agents 可用（客服用量代理）', agentsOk ? '' : '旧模块没有这条路由 → 需要重启 DSH');
+contractLine(learningOk, 'GET /api/learning/status 可用（每周复盘/学习）', learningOk ? '' : '旧模块没有这条路由 → 需要重启 DSH');
+contractLine(Boolean(health.learning), '/health 带 learning 摘要', health.learning ? '' : '旧模块没有这个字段');
 
 console.log('');
 const verdict =
@@ -234,6 +258,7 @@ const verdict =
   queueOk &&
   patrolOk &&
   autoOk &&
-  draftsOk;
+  draftsOk &&
+  learningOk;
 console.log(verdict ? '结论：一切正常。' : '结论：还有问题，见上面标 ✗ 的行。');
 process.exitCode = verdict ? 0 : 2;

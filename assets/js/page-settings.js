@@ -25,7 +25,7 @@ const SERVICE_LABEL = {
 };
 
 /** 页面状态（只在内存里，重新加载页面即重置）。 */
-const state = { health: null, settings: null, sync: null, syncError: null };
+const state = { health: null, settings: null, sync: null, syncError: null, learning: null, learningError: null };
 
 /** 同步状态的刷新与身份相关的按钮共用一枚忙碌标记，避免连点两下绑两次。 */
 let syncBusy = false;
@@ -462,6 +462,167 @@ function identityCard(health) {
   return card('身份与同步', syncBadge(sync), body);
 }
 
+/* ── 每周复盘与自动学习 ──────────────────────────────────────────────────
+ * 这张卡只回答三件事：开没开 / 上次下次什么时候 / 记忆体多大；再加五个可编辑项与一个保存入口。
+ *
+ * 状态摘要优先用 GET /learning/status（字段全）；拿不到就只画设置文件里的值并说明原因。
+ * 所有统计数字都来自服务端，前端不做计算；没有的字段用 — 或整行省略，不拿 0 冒充。
+ * ─────────────────────────────────────────────────────────────────────── */
+
+/** 套用档位：协议值是 off/review/safe，界面上只出现中文。 */
+const LEARNING_MODE_LABEL = {
+  off: '只复盘，不套用（不改生成结果）',
+  review: '只套用人工采纳的规则',
+  safe: '套用全部生效规则',
+};
+
+/** 周几：值仍然是 ISO 的 1..7（周一 = 1），界面显示中文。 */
+const WEEKDAY_LABEL = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+/**
+ * 建一个带 id 的下拉。
+ * dom.select 没有 id 参数，而保存时要按 id 取值 —— 这里自己拼一个，选项形状与它保持一致。
+ * @param {string} id - 元素 id。
+ * @param {Array<[string, string]>} entries - [值, 文案]。
+ * @param {string} value - 当前值。
+ * @returns {HTMLElement} select 元素。
+ */
+function idSelect(id, entries, value) {
+  const el = node('select', { id });
+  for (const [key, text] of entries) {
+    el.appendChild(node('option', { value: key, text, selected: key === value }));
+  }
+  el.value = value ?? '';
+  return el;
+}
+
+/** 学习服务状态摘要（只来自 GET /learning/status，字段缺就整行跳过）。 */
+function learningStatusRows(status) {
+  const memory = status.memory && typeof status.memory === 'object' ? status.memory : {};
+  const rules = memory.rules && typeof memory.rules === 'object' ? memory.rules : {};
+  const quality = status.dataQuality && typeof status.dataQuality === 'object' ? status.dataQuality : {};
+  const hasQuality = quality.confirmed !== undefined || quality.proxy !== undefined;
+  return kv([
+    ['上次复盘', status.lastWeeklyAt ? dateTime(status.lastWeeklyAt) + '（' + relative(status.lastWeeklyAt) + '）' : '还没跑过'],
+    ['下次复盘', status.nextWeeklyAt ? dateTime(status.nextWeeklyAt) + '（' + relative(status.nextWeeklyAt) + '）' : null],
+    ['上次压缩', status.lastCompactAt ? dateTime(status.lastCompactAt) : '还没压缩过'],
+    ['记忆体', Number.isFinite(Number(memory.bytes)) ? num(memory.bytes) + ' / ' + num(memory.capBytes) + ' 字节' : null],
+    [
+      '规则',
+      '生效 ' + num(rules.active) + ' · 候选 ' + num(rules.candidate)
+        + ' · 停用 ' + num(rules.disabled) + ' · 退役 ' + num(rules.retired),
+    ],
+    [
+      '样本质量',
+      hasQuality
+        ? '确认 ' + num(quality.confirmed) + ' · 代理 ' + num(quality.proxy)
+          + ' · 观察修改 ' + num(quality.observedEdits) + ' · 未确认 ' + num(quality.unconfirmed)
+        : null,
+    ],
+  ]);
+}
+
+/** 「每周复盘与自动学习」卡片。 */
+function learningCard() {
+  const settings = state.settings?.settings?.learning ?? {};
+  const status = state.learning;
+  const schedule = settings.schedule && typeof settings.schedule === 'object' ? settings.schedule : {};
+  const enabled = status ? status.enabled !== false : settings.enabled !== false;
+  const windowDays = Number.isFinite(Number(settings.windowDays)) ? Number(settings.windowDays) : 10;
+  const field = (label, inputNode, hint) =>
+    node('label', { class: 'field' }, [
+      node('span', { class: 'field-label', text: label }),
+      inputNode,
+      hint ? node('span', { class: 'field-hint', text: hint }) : null,
+    ]);
+
+  const body = [];
+  if (status) body.push(learningStatusRows(status));
+  else if (state.learningError) {
+    body.push(
+      node('div', {
+        class: 'muted',
+        text: '读不到学习服务状态（' + state.learningError.message + '）：下面显示的是设置文件里的值，保存仍然有效。',
+      }),
+    );
+  }
+  if (status?.lastError) {
+    body.push(
+      node('div', { class: 'banner banner-error' }, [
+        node('strong', { text: '最近一次自动复盘失败' }),
+        node('span', {
+          text: '（' + (status.lastError.at ? dateTime(status.lastError.at) : '时间未知') + '）'
+            + (status.lastError.message ?? ''),
+        }),
+      ]),
+    );
+  }
+  body.push(
+    node('div', {
+      class: 'muted',
+      text: '复盘只在本地读草稿与学习记忆：不打开浏览器、不发送任何消息；学到的规则仍要人工复核过才会发出。'
+        + '关掉开关后草稿生成完全回到模板，已学到的规则保留在本地。',
+    }),
+  );
+  body.push(
+    node('div', { class: 'field-row' }, [
+      field(
+        '启用每周复盘与自动学习',
+        node('span', { class: 'field-inline' }, [
+          node('input', { type: 'checkbox', id: 'learning-enabled', checked: enabled }),
+          node('span', { class: 'field-inline-note', text: enabled ? '已开启' : '已关闭' }),
+        ]),
+        '关掉后不会自动复盘、草稿生成也不套用学习规则；「复盘」页仍然可以手动跑一次看报告。',
+      ),
+      field(
+        '规则套用档位',
+        idSelect('learning-apply-mode', Object.entries(LEARNING_MODE_LABEL), settings.applyMode ?? 'safe'),
+        'off 只复盘不改变生成结果；review 只套用人工采纳的规则；safe 连自动提炼的 active 规则一起套用（要过硬证据阈值）。',
+      ),
+    ]),
+  );
+  body.push(
+    node('div', { class: 'field-row' }, [
+      field(
+        '自动复盘时间（周几与时刻）',
+        node('span', { class: 'field-inline' }, [
+          idSelect(
+            'learning-weekday',
+            WEEKDAY_LABEL.map((label, index) => [String(index + 1), label]),
+            String(schedule.weekday ?? 1),
+          ),
+          node('input', {
+            type: 'text',
+            id: 'learning-time',
+            value: schedule.time ?? '09:30',
+            placeholder: '09:30',
+            spellcheck: 'false',
+          }),
+        ]),
+        '按本机时区每周跑一次；到点插件自己复盘，不用打开控制台。时刻格式 HH:MM。',
+      ),
+      field(
+        '复盘窗口（天）',
+        node('input', {
+          type: 'number',
+          id: 'learning-window-days',
+          min: '7',
+          max: '30',
+          step: '1',
+          value: String(windowDays),
+        }),
+        '每次复盘回看最近多少天的草稿与人工修改（7–30 天）。',
+      ),
+    ]),
+  );
+
+  const head = node('div', { class: 'card-actions' }, [
+    status?.running ? badge('复盘中', 'warn') : enabled ? badge('已开启', 'ok') : badge('已关闭', 'idle'),
+    button('保存设置', () => save(null), 'primary'),
+  ]);
+  return card('每周复盘与自动学习', head, body);
+}
+
 /** 顶部告警条。 */
 function problemsOf(health) {
   const problems = [];
@@ -578,9 +739,46 @@ function settingsForm() {
   );
 }
 
-/** 保存设置。 */
+/**
+ * 从学习卡里读出一份 learning 补丁。
+ *
+ * 先在浏览器里把 HH:MM 与 7–30 天的窗口拦一道：服务端对非法值会**静默退回默认**，
+ * 人看到的却是「已保存」—— 下次复盘时间没变还查不出原因。所以这里宁可当场报错。
+ * schedule 只提交 weekday/time 两个可编辑项；monthlyDay/monthlyTime 由服务端的部分合并保留。
+ * @returns {object|null} 合法时返回补丁；不合法返回 null（并已 toast）。
+ */
+function learningPatch() {
+  const time = fieldValue('learning-time').trim();
+  if (!/^([01]?\d|2[0-3]):[0-5]\d$/.test(time)) {
+    toast('自动复盘时间要填 HH:MM，例如 09:30', 'error');
+    return null;
+  }
+  const windowDays = Number(fieldValue('learning-window-days'));
+  if (!Number.isInteger(windowDays) || windowDays < 7 || windowDays > 30) {
+    toast('复盘窗口要在 7–30 天之间', 'error');
+    return null;
+  }
+  const weekday = Number(fieldValue('learning-weekday'));
+  return {
+    enabled: document.getElementById('learning-enabled')?.checked === true,
+    applyMode: fieldValue('learning-apply-mode') || 'review',
+    windowDays,
+    schedule: {
+      weekday: Number.isInteger(weekday) && weekday >= 1 && weekday <= 7 ? weekday : 1,
+      time,
+    },
+  };
+}
+
+/** 保存设置。传 null 也可以：学习卡上的「保存设置」与 CLI 表单共用这一份保存逻辑。 */
 async function save(stateLabel) {
-  stateLabel.textContent = '保存中…';
+  const label = stateLabel ?? document.getElementById('save-state');
+  const learning = learningPatch();
+  if (!learning) {
+    if (label) label.textContent = '';
+    return;
+  }
+  if (label) label.textContent = '保存中…';
   const valueOf = (id) => document.getElementById(id)?.value ?? '';
   try {
     const saved = await post('/settings', {
@@ -594,13 +792,16 @@ async function save(stateLabel) {
       dataDir: valueOf('data-dir').trim(),
       sla: { defaultHours: valueOf('sla-hours') },
       retention: { auditDays: valueOf('audit-days') },
+      // 每周复盘与自动学习。服务端 mergeLearningSettings 会跟旧值逐键合并，
+      // 所以这里只提交界面上真正可编辑的那几项（monthlyDay / monthlyTime 原样保留）。
+      learning,
 
     });
-    stateLabel.textContent = saved.dataDirChanged ? '已保存，数据目录已热切换' : '已保存';
+    if (label) label.textContent = saved.dataDirChanged ? '已保存，数据目录已热切换' : '已保存';
     toast('设置已保存');
     await refresh();
   } catch (cause) {
-    stateLabel.textContent = '';
+    if (label) label.textContent = '';
     toast(`保存失败：${cause.message}`, 'error');
   }
 }
@@ -617,22 +818,25 @@ async function redetect() {
 }
 
 /**
- * 拉取设置、体检数据与同步状态。
+ * 拉取设置、体检数据、同步状态与学习状态。
  *
- * 同步状态单独一拉、单独失败：/sync/status 是这一版新加的接口，旧后端没有它，
- * 但它不该把整页设置拖垮 —— 拿不到就用 /health.sync 那份，再没有就不画那张卡。
+ * 后两者都单独一拉、单独失败：它们都是这一版新加的接口，旧后端没有，
+ * 但不该把整页设置拖垮 —— 拿不到就少画几行状态，设置表单照常能保存。
  */
 async function refresh() {
-  const [health, settings, sync] = await Promise.allSettled([
+  const [health, settings, sync, learning] = await Promise.allSettled([
     get('/health'),
     get('/settings'),
     get('/sync/status'),
+    get('/learning/status'),
   ]);
   if (health.status === 'rejected') throw health.reason;
   state.health = health.value;
   state.settings = settings.status === 'fulfilled' ? settings.value : state.settings;
   state.sync = sync.status === 'fulfilled' ? sync.value : null;
   state.syncError = sync.status === 'rejected' ? sync.reason : null;
+  state.learning = learning.status === 'fulfilled' ? learning.value : null;
+  state.learningError = learning.status === 'rejected' ? learning.reason : null;
   renderBody();
 }
 
@@ -657,6 +861,7 @@ function renderBody() {
       cliCard(health.clis.lark),
       servicesCard(health),
       dataCard(health),
+      learningCard(),
       identity,
     ]),
   );

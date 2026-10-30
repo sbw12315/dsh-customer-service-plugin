@@ -12,13 +12,29 @@
  */
 
 import { del, get, patch, post, toQuery } from './api.js';
-import { badge, button, clear, copy, input, node, panel, select, toast } from './dom.js';
-import { DASH, dateTime, num } from './format.js';
+import { badge, button, clear, copy, input, kv, node, panel, select, toast } from './dom.js';
+import { DASH, dateTime, num, pct, relative } from './format.js';
 import { channelsWithoutStores, groupByPlatform, unpatrolledPlatforms } from './platform-summary.js';
 
 const STATUS_LABEL = { draft: '草稿', approved: '已批准', filled: '已填入回复框', discarded: '已丢弃' };
 const STATUS_TONE = { draft: 'idle', approved: 'ok', filled: 'warn', discarded: 'idle' };
 const STORE_TONE = { ok: 'ok', failed: 'error', running: 'warn' };
+
+/**
+ * 草稿「发出结果」的展示口径。
+ *
+ * 注意**区分两套词**：接口入参是 kind: 'sent' | 'unused'（人点的是哪种按钮），
+ * 落库的 outcome.kind 是 'accepted' | 'modified' | 'unused'（服务端拿模板基线与最终文本比出来的结论）。
+ * 这里画的是后者 —— 运营关心的是「原样用了 / 改过才用 / 没用」，而不是记录了哪个按钮。
+ */
+const OUTCOME_LABEL = { accepted: '原样采用', modified: '修改后采用', unused: '未使用' };
+const OUTCOME_TONE = { accepted: 'ok', modified: 'warn', unused: 'idle' };
+
+/** 记录来源：来自哪个入口记下这条结果（后台还可能记 ticket_sent 等）。 */
+const OUTCOME_SOURCE_LABEL = {
+  draft_button: '草稿抽屉记录',
+  ticket_sent: '工单发出自动记录',
+};
 const POLL_MS = 3000;
 
 /**
@@ -1656,6 +1672,45 @@ function channelLabel(channelId) {
 }
 
 /**
+ * 一条草稿是不是「等着人确认发出」。
+ *
+ * 判据与服务端 drafts.counts().pendingOutcome 是同一套（见 lib/store/drafts.js）：
+ * 已批准 / 已填入、还没 outcome，并且确实有人工动作（手工填入、正文被改过、或明确点了批准）。
+ * 光凭 status=approved 就算 —— 那是人点的批准，机器不会自己点。
+ * @param {object} item - 草稿。
+ * @returns {boolean} 待确认时为 true。
+ */
+function pendingOutcome(item) {
+  if (!item || item.outcome) return false;
+  if (item.status !== 'approved' && item.status !== 'filled') return false;
+  if (item.filledBy === 'manual') return true;
+  if (item.status === 'approved') return true;
+  return Array.isArray(item.timeline) && item.timeline.some((entry) => entry && entry.action === 'edited');
+}
+
+/**
+ * 列表行里的「发出结果」徽章。
+ * @param {object} item - 草稿。
+ * @returns {HTMLElement|null} 徽章或 null。
+ */
+function outcomeBadge(item) {
+  const kind = item?.outcome?.kind;
+  if (!kind) return null;
+  return badge(OUTCOME_LABEL[kind] ?? kind, OUTCOME_TONE[kind] ?? 'idle');
+}
+
+/** 详情里的「学习套用」一行：本次生成套用了几条学习规则。 */
+function learnedText(item) {
+  const learned = item?.learned;
+  if (!learned || typeof learned !== 'object') return DASH;
+  const ids = Array.isArray(learned.ruleIds) ? learned.ruleIds : [];
+  const version = Number.isFinite(Number(learned.profileVersion))
+    ? '（profile v' + num(learned.profileVersion) + '）'
+    : '';
+  return ids.length > 0 ? '本次套用 ' + num(ids.length) + ' 条学习规则' + version : '本次没有命中学习规则';
+}
+
+/**
  * 按渠道分组的店铺/邮箱下拉。
  *
  * 选项来自草稿接口的 `facets`（基于**全部**草稿算），而不是当前这一页 —— 否则一按店铺
@@ -1791,6 +1846,9 @@ function renderDrafts() {
     return node('tr', { class: classes, onclick: () => openDrawer(item.id) }, [
       node('td', {}, [
         badge(STATUS_LABEL[item.status] ?? item.status, STATUS_TONE[item.status] ?? 'idle'),
+        // 发出结果的徽章与「待确认」互斥：记过 outcome 的草稿不再提示待确认。
+        outcomeBadge(item)
+          ?? (pendingOutcome(item) ? node('span', { class: 'badge badge-warn', text: '待确认发出' }) : null),
         isNew ? node('span', { class: `badge badge-new badge-new-${recent.color}`, text: '本次新增' }) : null,
       ]),
       node('td', { text: item.storeName || item.storeId }),
@@ -2060,6 +2118,186 @@ function deliverySection(item) {
   }
 }
 
+/* ── 记录发出结果（只记事，不发送） ──────────────────────────────────────── */
+
+/**
+ * 把一条 outcome 说成一句人话（toast 用）。
+ * @param {object|null} outcome - 服务端返回的 outcome。
+ * @returns {string} 文案。
+ */
+function outcomeToast(outcome) {
+  if (!outcome || typeof outcome !== 'object') return '已记录';
+  if (outcome.kind === 'accepted') return '已记录：原样采用';
+  if (outcome.kind === 'modified') {
+    const similarity = Number(outcome.similarity);
+    return Number.isFinite(similarity)
+      ? '已记录：修改后采用（相似度 ' + pct(similarity) + '）'
+      : '已记录：修改后采用';
+  }
+  if (outcome.kind === 'unused') return '已记录：未使用';
+  return '已记录';
+}
+
+/**
+ * 抽屉里的「记录发出结果（只记事，不发送）」区块。
+ *
+ * 这是整个插件唯一记录「这份草稿最后有没有被用、人改了多少」的地方：它只写本地草稿库
+ * 与学习记忆（POST /drafts/:id/outcome），**不会**调用任何平台发送动作 —— 真正的发送
+ * 必须由人在平台上亲自完成。页面上一个发送按钮都没有，这里也一样。
+ *
+ * 三种动作对应接口入参：
+ *   - 原样发出 → { kind: 'sent' }（不带 finalBody，服务端拿当前草稿正文当最终文本）；
+ *   - 改过发出 → { kind: 'sent', finalBody }（预填草稿正文，人贴实际发出去的那份）；
+ *   - 没用这份 → { kind: 'unused' }。
+ * 服务端按模板基线（generatedBody）与最终文本比出 accepted / modified / unused；
+ * 已有记录默认 409 拒绝，点「更正」并确认后才会带 overwrite:true 覆盖。
+ * @param {object} item - 草稿。
+ * @returns {HTMLElement} 区块节点。
+ */
+function outcomeSection(item) {
+  const section = node('div', { class: 'drawer-section' });
+  section.appendChild(node('h3', { text: '记录发出结果（只记事，不发送）' }));
+
+  const recorded = item.outcome && typeof item.outcome === 'object' ? item.outcome : null;
+  let busy = false;
+
+  /** 提交一条结果；成功后重拉列表并重画抽屉，失败只 toast。 */
+  const finish = async (payload) => {
+    if (busy) return;
+    busy = true;
+    try {
+      const data = await post('/drafts/' + encodeURIComponent(item.id) + '/outcome', payload);
+      if (data?.item) state.drawer = data.item;
+      toast(outcomeToast(data?.outcome));
+      try {
+        await refreshDrafts();
+      } catch (cause) {
+        toast('记录已保存，但列表刷新失败：' + cause.message, 'error');
+      }
+      renderDrawer();
+    } catch (cause) {
+      toast('记录失败：' + cause.message, 'error');
+      // 409 = 别处已经记过这条（例如从工单发出时自动记了一次）。别让人对着一条
+      // 「已记录过」的记录继续点：重开一次抽屉，把服务端上那份结果露出来。
+      if (cause?.status === 409) openDrawer(item.id);
+    } finally {
+      busy = false;
+    }
+  };
+
+  /** 画记录按钮（overwrite=true 时用于更正已有记录）。 */
+  const buildRecorder = (overwrite) => {
+    const box = node('div', {});
+    if (overwrite) {
+      box.appendChild(
+        node('div', { class: 'banner banner-warn' }, [
+          node('span', { text: '正在更正已有记录：确认后会覆盖上一次结果。这里只记事，不会发送任何消息。' }),
+        ]),
+      );
+    }
+    box.appendChild(
+      node('div', {
+        class: 'muted',
+        text: '只记录结果，不发送任何消息。「原样发出」按已保存的草稿正文记录；'
+          + '刚刚改过上面的正文，请先点「保存修改」，或用「改过发出」贴最终发出的文本。',
+      }),
+    );
+
+    const finalBox = node('textarea', { class: 'draft-body', spellcheck: 'false' });
+    finalBox.value = item.body ?? '';
+    const editor = node('div', { class: 'field' }, [
+      node('span', { class: 'field-label', text: '最终发出的文本' }),
+      finalBox,
+      node('span', { class: 'field-hint', text: '预填的是草稿正文。这里贴实际发出去的那份；服务端只留 diff 摘要与哈希，不保存原文。' }),
+    ]);
+    editor.hidden = true;
+
+    const cancelEdit = button('取消', () => {
+      editor.hidden = true;
+      confirmEdit.hidden = true;
+      cancelEdit.hidden = true;
+      actions.hidden = false;
+    });
+    cancelEdit.hidden = true;
+
+    const confirmEdit = button('确认记录（修改后发出）', () => {
+      const text = finalBox.value;
+      if (!text.trim()) {
+        toast('最终发出的文本不能为空', 'error');
+        return;
+      }
+      finish(overwrite ? { kind: 'sent', finalBody: text, overwrite: true } : { kind: 'sent', finalBody: text });
+    }, 'primary');
+    confirmEdit.hidden = true;
+
+    const actions = node('div', { class: 'actions' }, [
+      button('原样发出', () => finish(overwrite ? { kind: 'sent', overwrite: true } : { kind: 'sent' }), 'primary'),
+      button('改过发出', () => {
+        editor.hidden = false;
+        confirmEdit.hidden = false;
+        cancelEdit.hidden = false;
+        actions.hidden = true;
+        finalBox.focus();
+      }),
+      button('没用这份', () => finish(overwrite ? { kind: 'unused', overwrite: true } : { kind: 'unused' }), 'warn'),
+    ]);
+
+    box.appendChild(actions);
+    box.appendChild(editor);
+    box.appendChild(node('div', { class: 'actions' }, [confirmEdit, cancelEdit]));
+    return box;
+  };
+
+  // ── 已记录：先把上一次结果摆出来，要改再点「更正」（避免误覆盖） ──────────
+  if (recorded) {
+    const recordedBox = node('div', {});
+    recordedBox.appendChild(
+      node('div', { class: 'chips' }, [
+        badge(OUTCOME_LABEL[recorded.kind] ?? recorded.kind ?? '已记录', OUTCOME_TONE[recorded.kind] ?? 'idle'),
+        Number.isFinite(Number(recorded.similarity))
+          ? badge('相似度 ' + pct(recorded.similarity), 'idle')
+          : null,
+      ]),
+    );
+    recordedBox.appendChild(
+      kv([
+        ['记录时间', recorded.at ? dateTime(recorded.at) + '（' + relative(recorded.at) + '）' : null],
+        ['来源', OUTCOME_SOURCE_LABEL[recorded.source] ?? recorded.source ?? null],
+        [
+          '长度变化',
+          Number.isFinite(Number(recorded.lengthBefore)) || Number.isFinite(Number(recorded.lengthAfter))
+            ? num(recorded.lengthBefore) + ' 字 → ' + num(recorded.lengthAfter) + ' 字'
+            : null,
+        ],
+        ['改动标签', Array.isArray(recorded.tags) && recorded.tags.length > 0 ? recorded.tags.join('、') : null],
+      ]),
+    );
+    recordedBox.appendChild(
+      node('div', { class: 'muted', text: '这条记录只用于复盘与学习，不会发送任何消息。' }),
+    );
+    const recorderBox = node('div', {});
+    recordedBox.appendChild(
+      node('div', { class: 'actions' }, [
+        button('更正结果', () => {
+          const ok = window.confirm(
+            '更正这条草稿的发出结果？\n\n已有记录会被覆盖（服务端会重新比一次 diff）。这里只记事，不会发送任何消息。',
+          );
+          if (!ok) return;
+          recordedBox.hidden = true;
+          recorderBox.appendChild(buildRecorder(true));
+        }, 'warn'),
+      ]),
+    );
+    section.appendChild(recordedBox);
+    section.appendChild(recorderBox);
+    return section;
+  }
+
+  // ── 还没记录：三种动作 ─────────────────────────────────────────────────
+  section.appendChild(buildRecorder(false));
+  return section;
+}
+
 function renderDrawer() {
   const existing = document.getElementById('drawer');
   if (existing) existing.remove();
@@ -2095,6 +2333,14 @@ function renderDrawer() {
         node('dd', { text: item.language?.label ?? DASH }),
         node('dt', { text: '生成时间' }),
         node('dd', { text: dateTime(item.createdAt) }),
+        node('dt', { text: '发出结果' }),
+        node('dd', {}, [
+          item.outcome?.kind
+            ? badge(OUTCOME_LABEL[item.outcome.kind] ?? item.outcome.kind, OUTCOME_TONE[item.outcome.kind] ?? 'idle')
+            : node('span', { class: 'muted', text: '还没记录（见下面「记录发出结果」）' }),
+        ]),
+        node('dt', { text: '学习套用' }),
+        node('dd', { text: learnedText(item) }),
       ]),
       item.notes?.length
         ? node('div', { class: 'banner banner-warn' }, item.notes.map((note) => node('div', { text: `· ${note}` })))
@@ -2111,6 +2357,8 @@ function renderDrawer() {
       // 被画成「送到亚马逊」，按钮还会去打亚马逊的填入接口 —— 点下去注定失败或填错地方。
       // 现在认不出的平台宁可什么都不画，也不冒充别的渠道。
       deliverySection(item),
+      // 只记事、不发送：发出动作只能在平台页面上由人完成，这里记录「最后用没用、改了多少」。
+      outcomeSection(item),
       node('div', { class: 'drawer-section' }, [
         node('h3', { text: '处理记录' }),
         node('ol', { class: 'timeline' }, (item.timeline ?? []).map((entry) =>

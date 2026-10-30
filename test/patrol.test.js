@@ -131,8 +131,8 @@ function fakeAdapter(opts = {}) {
   };
 }
 
-/** 建一套巡逻依赖。 */
-function makeService(adapter, settings = {}, extraAdapters = {}, loginState = undefined) {
+/** 建一套巡逻依赖。extra 可注入 learning 等可选依赖。 */
+function makeService(adapter, settings = {}, extraAdapters = {}, loginState = undefined, extra = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-patrol-'));
   const drafts = createDraftStore({ dir: path.join(dir, 'drafts'), logger: silent });
   const queue = createQueueStore({ file: path.join(dir, 'queue.json'), logger: silent });
@@ -145,6 +145,7 @@ function makeService(adapter, settings = {}, extraAdapters = {}, loginState = un
     stateFile: path.join(dir, 'run', 'patrol-last.json'),
     // 可选注入：不给的时候引擎自己建一个空的登录服务，行为仍然成立。
     ...(loginState ? { loginState } : {}),
+    ...extra,
   });
   return { service, drafts, queue, dir };
 }
@@ -852,4 +853,198 @@ test('自动登录抛错：降级成「未登录跳过」，绝不让巡逻整�
   assert.equal(run.progress.sourcesFailed, 0);
   // 另一家店照常跑完，不受影响。
   assert.equal(run.sources.find((source) => source.storeId === 's2').status, 'ok');
+});
+
+/* ── 回复学习套用（v0.17.0） ──────────────────────────────────────────────
+ * 巡逻生成草稿时，如果注入了 learning 服务，就在模板原文上套用学到的规则。
+ * 三条硬约束：① 落库/写外部草稿箱的是「最终版」；② learned 如实记录版本与规则；
+ * ③ 学习服务没配 / 没有 apply / 抛错，都不能让巡逻失败 —— 退回模板原文继续跑。
+ * ───────────────────────────────────────────────────────────────────────── */
+
+test('回复学习：套用规则后的正文落库，learned 记录版本与规则 id', async () => {
+  const adapter = fakeAdapter();
+  const contexts = [];
+  const learning = {
+    apply(body, ctx) {
+      contexts.push({ ...ctx });
+      return {
+        body: body + ' [learned]',
+        profileVersion: 3,
+        ruleIds: ['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9'],
+      };
+    },
+  };
+  const { service, drafts } = makeService(adapter, {}, {}, undefined, { learning });
+  service.start({});
+  await waitFor(() => service.snapshot().run.status !== 'running');
+  const run = service.snapshot().run;
+
+  assert.equal(run.status, 'done');
+  assert.equal(run.progress.draftsCreated, 3);
+  const all = drafts.list({}).items;
+  assert.equal(all.length, 3);
+  for (const item of all) {
+    assert.ok(item.body.endsWith('[learned]'), '正文要被学习规则改写');
+    assert.equal(item.generatedBody, item.body, '基线 = 套用后的最终正文');
+    assert.equal(item.generatedSource, 'template');
+    assert.equal(item.generatedRunId, run.id);
+    assert.deepEqual(item.learned, {
+      profileVersion: 3,
+      ruleIds: ['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8'],
+    });
+  }
+
+  // 学习服务要拿得到「这条草稿是什么意图 / 哪个平台 / 哪家店」，才能挑规则。
+  assert.equal(contexts.length, 3);
+  assert.deepEqual([...new Set(contexts.map((ctx) => ctx.platform))], ['amazon']);
+  assert.deepEqual([...new Set(contexts.map((ctx) => ctx.storeId))].sort(), ['s1', 's2']);
+  assert.ok(contexts.every((ctx) => typeof ctx.intent === 'string' && ctx.intent !== ''));
+});
+
+test('回复学习：apply 抛错时巡逻照常成功，正文退回模板原文', async () => {
+  const adapter = fakeAdapter();
+  const learning = {
+    apply() {
+      throw new Error('规则库炸了');
+    },
+  };
+  const { service, drafts } = makeService(adapter, {}, {}, undefined, { learning });
+  service.start({});
+  await waitFor(() => service.snapshot().run.status !== 'running');
+  const run = service.snapshot().run;
+
+  assert.equal(run.status, 'done');
+  assert.equal(run.progress.draftsCreated, 3, '学习坏了不能少生成草稿');
+  assert.equal(run.progress.errors, 0, '学习失败不是巡逻故障');
+  const all = drafts.list({}).items;
+  assert.equal(all.every((item) => item.learned === null), true);
+  assert.equal(all.every((item) => item.body === item.generatedBody), true);
+  const cain = all.find((item) => item.buyer === 'cain');
+  assert.match(cain.body, /replacement/i, '退回模板原文');
+  assert.ok(
+    run.log.some((entry) => entry.level === 'warn' && /学习/.test(entry.message)),
+    '要留一条 warn 日志，别静默降级',
+  );
+});
+
+test('回复学习：没有 learning 服务时行为与旧版一致', async () => {
+  const adapter = fakeAdapter();
+  const { service, drafts } = makeService(adapter);
+  service.start({});
+  await waitFor(() => service.snapshot().run.status !== 'running');
+  const run = service.snapshot().run;
+
+  assert.equal(run.status, 'done');
+  const all = drafts.list({}).items;
+  assert.equal(all.length, 3);
+  assert.equal(all.every((item) => item.learned === null), true);
+  assert.equal(all.every((item) => item.generatedBody === item.body), true);
+  assert.equal(all.every((item) => item.generatedSource === 'template'), true);
+  assert.equal(all.every((item) => item.generatedRunId === run.id), true);
+  // 没配学习服务不该产生「学习」相关的噪音日志。
+  assert.equal(run.log.some((entry) => /学习/.test(entry.message)), false);
+});
+
+test('回复学习：learning 服务没有 apply 时记 warn，巡逻不受影响', async () => {
+  const adapter = fakeAdapter();
+  const { service, drafts } = makeService(adapter, {}, {}, undefined, { learning: {} });
+  service.start({});
+  await waitFor(() => service.snapshot().run.status !== 'running');
+  const run = service.snapshot().run;
+
+  assert.equal(run.status, 'done');
+  assert.equal(run.progress.draftsCreated, 3);
+  assert.ok(
+    run.log.some((entry) => entry.level === 'warn' && /没有 apply/.test(entry.message)),
+    '配置错了要看得出来',
+  );
+  assert.equal(drafts.list({}).items.every((item) => item.learned === null), true);
+});
+
+test('回复学习：只返回规则版本、没改正文时，正文保持模板原文但 learned 照记', async () => {
+  const adapter = fakeAdapter();
+  const learning = { apply: () => ({ profileVersion: 7, ruleIds: ['tone'] }) };
+  const { service, drafts } = makeService(adapter, {}, {}, undefined, { learning });
+  service.start({});
+  await waitFor(() => service.snapshot().run.status !== 'running');
+
+  const all = drafts.list({}).items;
+  assert.equal(all.every((item) => item.body === item.generatedBody), true);
+  assert.equal(
+    all.every((item) => item.learned && item.learned.profileVersion === 7 && item.learned.ruleIds[0] === 'tone'),
+    true,
+  );
+});
+
+test('回复学习：写进外部草稿箱（飞书）的也是套用后的最终正文', async () => {
+  const adapter = fakeAdapter();
+  const externalBodies = [];
+  adapter.createExternalDraft = async (store, payload) => {
+    externalBodies.push(payload.body);
+    return { draftId: 'fd_' + externalBodies.length };
+  };
+  const learning = {
+    apply: (body) => ({ body: body + ' [learned]', profileVersion: 1, ruleIds: ['r1'] }),
+  };
+  const { service, drafts } = makeService(adapter, {}, {}, undefined, { learning });
+  service.start({ writeMailDrafts: true });
+  await waitFor(() => service.snapshot().run.status !== 'running');
+  const run = service.snapshot().run;
+
+  assert.equal(run.progress.externalDrafts, 3);
+  assert.equal(externalBodies.length, 3);
+  const stored = drafts.list({}).items.map((item) => item.body).sort();
+  assert.deepEqual(externalBodies.slice().sort(), stored, '外部草稿箱与库里必须同一份正文');
+  assert.equal(externalBodies.every((body) => body.endsWith('[learned]')), true);
+});
+
+test('自动填入回复框后记录 filledBy=auto，学习层据此区分「自动用了」和「人工填的」', async () => {
+  const adapter = fakeAdapter();
+  const filledTexts = [];
+  adapter.fillOpenConversation = async (store, body) => {
+    filledTexts.push(body);
+    return { filled: true };
+  };
+  const { service, drafts } = makeService(adapter);
+  service.start({ autoFillAmazon: true });
+  await waitFor(() => service.snapshot().run.status !== 'running');
+
+  assert.equal(filledTexts.length, 3);
+  const filled = drafts.list({ status: 'filled' }).items;
+  assert.equal(filled.length, 3);
+  for (const item of filled) {
+    assert.equal(item.filledBy, 'auto');
+    assert.ok(item.filledAt, 'filledAt 要记下来');
+  }
+
+  // 第二次巡逻：已填入的草稿属于「人工动过」，正文不被覆盖，filledBy 也保持。
+  service.start({ autoFillAmazon: true });
+  await waitFor(() => service.snapshot().run.status !== 'running');
+  const again = drafts.list({ status: 'filled' }).items;
+  assert.equal(again.every((item) => item.filledBy === 'auto'), true);
+  assert.equal(again.every((item) => item.body === item.generatedBody), true);
+});
+
+test('回复学习：人工改过的草稿再次巡逻不被学习版覆盖，基线也保持第一次的', async () => {
+  const adapter = fakeAdapter();
+  const learning = {
+    apply: (body, ctx) => ({ body: body + ' [v' + ctx.storeId + ']', profileVersion: 2, ruleIds: ['r1'] }),
+  };
+  const { service, drafts } = makeService(adapter, {}, {}, undefined, { learning });
+  service.start({});
+  await waitFor(() => service.snapshot().run.status !== 'running');
+  const cain = drafts.list({}).items.find((item) => item.buyer === 'cain');
+  const baseline = cain.generatedBody;
+  assert.ok(baseline.endsWith('[vs1]'), '第一次生成就套用了学习规则');
+  drafts.patch(cain.id, { body: '人手改过的最终正文' });
+
+  service.start({});
+  await waitFor(() => service.snapshot().run.status !== 'running');
+  const run = service.snapshot().run;
+  assert.equal(run.progress.draftsPreserved, 1);
+
+  const after = drafts.get(cain.id);
+  assert.equal(after.body, '人手改过的最终正文');
+  assert.equal(after.generatedBody, baseline, '基线冻结在第一次生成，复盘才有 diff 可做');
+  assert.deepEqual(after.learned, { profileVersion: 2, ruleIds: ['r1'] });
 });

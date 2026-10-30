@@ -17,6 +17,9 @@ const ROUTES = [
   // 「客服用量」和「统计」是两件事：统计看的是工单与插件运行，客服用量看的是**每个人**干了多少。
   // 数据来自插件侧代理的平台接口，拿不到时页面自己会说清楚（见 page-agents.js）。
   { hash: '#/work/agents', group: 'work', label: '客服用量', load: () => import('./page-agents.js') },
+  // 复盘是「回看过去十天的草稿与人工改法」，与统计（工单/插件运行）和客服用量（人）都不是一回事。
+  // 它只读本地草稿与学习记忆，不发任何消息。
+  { hash: '#/work/learning', group: 'work', label: '复盘', load: () => import('./page-learning.js') },
   { hash: '#/settings', group: 'settings', label: '设置', load: () => import('./page-settings.js') },
 ];
 
@@ -98,7 +101,10 @@ const HOST_CONTRACT = {
   // 结果就是每个平台块底下的定时巡检整块消失 —— 所以必须靠能力位认出来。
   // sync.identity：设置页的「身份与同步」卡与客服用量页都要靠 /sync/status、/health.sync 才画得出来。
   // 旧后端缺这两个字段时，那张卡会整块消失 —— 不提示的话，人只会以为「这个功能没了」。
-  capabilities: ['drafts.delete', 'patrol.autoPerChannel', 'patrol.channelSwitch', 'sync.identity'],
+  // learning.weekly：复盘页靠 /learning/status、/learning/report、/learning/profile 与草稿的
+  // outcome 字段画出来。旧后端没有这几条路由与字段（页面会整块空着），所以必须靠能力位认出来，
+  // 让顶部直接提示重启 DSH —— 后端在 lib/index.js 的 /meta 里报同一个名字。
+  capabilities: ['drafts.delete', 'patrol.autoPerChannel', 'patrol.channelSwitch', 'sync.identity', 'learning.weekly'],
 };
 
 /** 错配时把「缺了什么」记下来，贴在提示里，避免使用者只看到一句 404。 */
