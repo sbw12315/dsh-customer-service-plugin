@@ -31,6 +31,9 @@ function loadBundle(options = {}) {
   const entry = { captured: null };
   const registrations = [];
   const components = [];
+  const rightRegistrations = [];
+  const rightOpenCalls = [];
+  const rightOption = options.rightSidebar === true ? {} : options.rightSidebar;
   const slotsMode = options.slotsMode ?? 'property';
   const slots =
     slotsMode === 'none'
@@ -45,6 +48,24 @@ function loadBundle(options = {}) {
               return () => {};
             },
           };
+
+  // 右侧栏是 v0.18.0 的**可选**增强：测试里按需提供两张服务面。
+  const rightTabs = rightOption
+    ? {
+        register: (definition) => {
+          rightRegistrations.push(definition);
+          return () => {};
+        },
+      }
+    : null;
+  const rightNav = rightOption
+    ? {
+        openTab: (...args) => {
+          rightOpenCalls.push(args);
+          if (rightOption.openThrows) throw new Error('no session');
+        },
+      }
+    : null;
 
   const sandboxWindow = {
     __ModuleLoader__: {
@@ -68,7 +89,40 @@ function loadBundle(options = {}) {
   const ctx = { effect: (fn) => fn() };
   if (slotsMode === 'property') ctx.slots = slots;
   if (slotsMode === 'get') ctx.get = (key) => (key === 'slots' ? slots : undefined);
-  return { entry: entry.captured, exports, ctx, registrations, components };
+
+  if (rightOption) {
+    // 真实 DSH 里右侧栏服务由另一个插件提供，本插件用 ctx.inject 等它就绪；
+    // 沙箱里同步回调，避免让客户端 bundle 依赖真实的 Cordis 调度。
+    const scope = {
+      slots,
+      sidebarRightTabs: rightTabs,
+      sidebarRight: rightNav,
+      effect: (fn) => fn(),
+    };
+    ctx.inject = (deps, callback) => {
+      callback(scope);
+      return { dispose: () => {} };
+    };
+    // 同时提供属性/ctx.get 两条退路，让「没有 ctx.inject 的旧运行时」也有测试覆盖。
+    ctx.sidebarRightTabs = rightTabs;
+    ctx.sidebarRight = rightNav;
+    const get = ctx.get;
+    ctx.get = (key) => {
+      if (key === 'sidebarRightTabs') return rightTabs;
+      if (key === 'sidebarRight') return rightNav;
+      return get ? get(key) : undefined;
+    };
+  }
+
+  return {
+    entry: entry.captured,
+    exports,
+    ctx,
+    registrations,
+    components,
+    rightRegistrations,
+    rightOpenCalls,
+  };
 }
 
 /**
@@ -241,6 +295,89 @@ test('浮层关闭时返回 null；底部按钮是可点击的「客服」', () 
   assert.equal(rendered.children[1], '客服');
   const buttonIcon = render(rendered.children[0]);
   assert.equal(buttonIcon.type, 'svg');
+});
+
+/* ── 右侧栏挂载（v0.18.0） ───────────────────────────────────────────────── */
+
+test('有右侧栏服务时：额外注册 tab 类型、tab body、对话头部入口，原有四入口不变', () => {
+  const { exports, ctx, registrations, rightRegistrations } = loadBundle({ rightSidebar: true });
+  exports.apply(ctx);
+
+  assert.deepEqual(
+    registrations.map((item) => item.name),
+    [
+      'sidebar.footer.action',
+      'shell.overlay',
+      'sidebar.panellist',
+      'main',
+      'sidebar.right.pane.tab',
+      'conversation.session.header.actions',
+    ],
+  );
+  const body = registrations.find((item) => item.name === 'sidebar.right.pane.tab');
+  assert.equal(body.key, 'dsh-customer-service-plugin/sidebar-right');
+  const header = registrations.find((item) => item.name === 'conversation.session.header.actions');
+  assert.equal(header.id, 'customer-service-right');
+  assert.equal(header.label, '客服');
+
+  assert.equal(rightRegistrations.length, 1);
+  const definition = rightRegistrations[0];
+  assert.equal(definition.id, body.key, 'tab 类型 id 必须与 body 的 slot key 一致');
+  assert.equal(definition.kind, 'customer-service');
+  assert.equal(definition.title(), '客服控制台');
+  assert.equal(definition.keepMounted, true, '切 tab / 折叠右侧栏时 iframe 不能重载');
+  assert.equal(definition.guide.length, 1);
+  assert.equal(definition.guide[0].title(), '客服控制台');
+  assert.equal(typeof definition.guide[0].description(), 'string');
+  assert.equal(typeof definition.guide[0].icon, 'function', 'guide 卡片要有耳机图标');
+});
+
+test('右侧栏 body 还是同一个 /cs/ 控制台 iframe，并透传宿主明暗主题', () => {
+  const { exports, ctx, registrations, components } = loadBundle({
+    rightSidebar: true,
+    dom: {},
+    getComputedStyle: () => ({ getPropertyValue: () => '#17181b' }),
+  });
+  exports.apply(ctx);
+  const element = renderSlot(registrations, components, 'sidebar.right.pane.tab');
+  assert.equal(element.type, 'iframe');
+  assert.equal(element.props.title, '客服控制台');
+  assert.equal(element.props.src, '/cs/?theme=dark');
+  assert.equal(element.props.style.width, '100%');
+  assert.equal(element.props.style.height, '100%');
+});
+
+test('对话头部「客服」按钮：点击调用 sidebarRight.openTab(customer-service)', () => {
+  const { exports, ctx, registrations, components, rightOpenCalls } = loadBundle({ rightSidebar: true });
+  exports.apply(ctx);
+  const button = renderSlot(registrations, components, 'conversation.session.header.actions');
+  assert.equal(button.type, 'button');
+  assert.equal(button.props.title, '在右侧栏打开客服控制台');
+  button.props.onClick();
+  assert.deepEqual(rightOpenCalls, [['customer-service']]);
+});
+
+test('右侧栏 openTab 失败（没有会话）时回退到原来的浮层', () => {
+  const { exports, ctx, registrations, components } = loadBundle({
+    rightSidebar: { openThrows: true },
+  });
+  exports.apply(ctx);
+  const button = renderSlot(registrations, components, 'conversation.session.header.actions');
+  button.props.onClick();
+  const overlay = renderSlot(registrations, components, 'shell.overlay');
+  assert.equal(overlay.type, 'div');
+  assert.equal(overlay.props.role, 'dialog');
+});
+
+test('没有右侧栏服务时不注册右侧栏入口（旧版 DSH 行为不变）', () => {
+  const { exports, ctx, registrations, rightRegistrations } = loadBundle();
+  exports.apply(ctx);
+  assert.equal(registrations.length, 4);
+  assert.equal(rightRegistrations.length, 0);
+  assert.equal(
+    registrations.some((item) => item.name === 'sidebar.right.pane.tab'),
+    false,
+  );
 });
 
 test('侧栏图标是内联矢量耳机，不依赖字体或 emoji', () => {
