@@ -4,8 +4,19 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ROUTES, apply, intOf, matchPath, matchRoute } from '../lib/index.js';
+import { fileURLToPath } from 'node:url';
+import {
+  ROUTES,
+  apply,
+  beijingDay,
+  intOf,
+  matchPath,
+  matchRoute,
+  parseDayParam,
+  resolveAgentsRange,
+} from '../lib/index.js';
 import { formatClock, zonedMinutes } from '../lib/auto-patrol.js';
+import { DEFAULT_SYNC_BASE_URL } from '../lib/settings.js';
 import { LOGIN_STATES, LOGIN_FORM_SELECTORS, createTikTokAdapter } from '../lib/platforms/tiktok.js';
 
 /** 造一个只实现插件用到的那部分能力的 ctx。 */
@@ -106,6 +117,32 @@ function fakeContext() {
   };
 }
 
+/**
+ * 隔离同步相关设置文件：`~/.dsh/customer-service/default/settings.json` 是**全局共用**的一份，
+ * 别的测试（或真实使用过的机器）可能已经把同步令牌绑上去了。同步那几条用例要断言
+ * 「没绑定时的状态」，所以先把旧的挪开、跑完还原。没有这个文件时什么也不做。
+ * @returns {() => void} 还原函数。
+ */
+function isolateGlobalSyncSettings() {
+  const file = path.join(os.homedir(), '.dsh', 'customer-service', 'default', 'settings.json');
+  const backup = `${file}.cs-test-${process.pid}-${Date.now()}.bak`;
+  let moved = false;
+  try {
+    fs.renameSync(file, backup);
+    moved = true;
+  } catch {
+    moved = false;
+  }
+  return () => {
+    if (!moved) return;
+    try {
+      fs.renameSync(backup, file);
+    } catch {
+      /* 还原失败就让它留着 .bak，不能因此让测试挂掉 */
+    }
+  };
+}
+
 /** 起插件并跑一段断言。 */
 async function withPlugin(run) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-routes-'));
@@ -147,6 +184,16 @@ async function withPlugin(run) {
   } finally {
     delete process.env.DSH_CS_DIR;
   }
+}
+
+/** 给「绑定令牌」用的假平台：设备校验接口返回 200，带一个只有本人看得到的客服名。 */
+function stubTokenVerify(ctx, body = { agents: [{ name: '小林', sessions: 0 }], unbound: {} }) {
+  const calls = [];
+  ctx.pluginRuntime.fetch = async (url, options = {}) => {
+    calls.push({ url, options });
+    return { status: 200, ok: true, text: async () => JSON.stringify(body) };
+  };
+  return calls;
 }
 
 test('matchPath 处理单段参数、长度不符与百分号编码', () => {
@@ -1176,6 +1223,527 @@ test('SHEIN 渠道：已启用 —— 认自己的店、参与巡逻，且校准
   });
 });
 
+
+/* ── 同步（多端看板）：状态 / 手动触发 / 令牌绑定（task-1） ─────────────────────
+ * 这一组接口的共同前提是「缺什么都答得出来」：没开同步、没配地址、没绑令牌，
+ * 都只是 status 里的一个字段，不是 500。而令牌**只进不出** —— 响应里永远只有 8 位前缀。
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+test('GET /health 带 sync 摘要，且不含任何令牌内容', async () => {
+  await withPlugin(async ({ call }) => {
+    const health = await call('GET', '/health');
+    const sync = health.payload.data.sync;
+    assert.ok(sync, '/health 要有 sync 字段（体检页据此看同步开没开）');
+    // 出厂：关闭、未就绪、没有待发事件。
+    assert.equal(sync.enabled, false, '同步出厂关闭');
+    assert.equal(sync.configured, false);
+    // 出厂就把平台地址填好（见 lib/settings.js 的 DEFAULT_SYNC_BASE_URL）：一机一人部署不该每台手抄地址。
+    assert.equal(sync.baseUrl, DEFAULT_SYNC_BASE_URL);
+    assert.equal(sync.pending, 0);
+    assert.equal(sync.lastSuccessAt, null);
+    assert.equal(sync.lastError, null);
+    // **不含令牌**：连字段名都不能出现（token/tokenHash/secret）。
+    const keys = Object.keys(sync).map((key) => key.toLowerCase());
+    assert.equal(keys.some((key) => key.includes('token')), false, `health.sync 不能带令牌字段：${keys}`);
+  });
+});
+
+test('GET /sync/status：未启用时也答得出来，并说清缺哪几件', async () => {
+  const restore = isolateGlobalSyncSettings();
+  try {
+  await withPlugin(async ({ call }) => {
+    const res = await call('GET', '/sync/status');
+    assert.equal(res.status, 200);
+    const status = res.payload.data;
+    assert.equal(status.enabled, false);
+    assert.equal(status.configured, false);
+    assert.ok(status.missing.includes('enabled'), '要说清「开关没开」');
+    // 地址有出厂默认值，所以不再算「缺」；剩下要补的是开关与令牌。
+    assert.equal(status.baseUrl, DEFAULT_SYNC_BASE_URL);
+    assert.equal(status.missing.includes('baseUrl'), false, '默认地址不该被报成缺件');
+    assert.ok(status.missing.includes('token'), '要说清「令牌没绑」');
+    assert.equal(status.tokenHint, null);
+    assert.equal(status.credentialPresent, false);
+    // 身份：没绑定的机器不编造安装 id，也不编造操作者。
+    // operatorKind 只看「这台机器绑了哪个客服」—— 控制台令牌是**设备级**的，同机所有人共用，
+    // 拿它当操作者会把三个人记成一个人（设备本来就由 installationId 区分）。
+    assert.equal(status.identity.installationId, null);
+    assert.equal(status.identity.operatorKind, 'unbound');
+    assert.equal(status.identity.operatorId, 'unbound');
+    // 发件箱盘点一定在（哪怕同步层自己还没起来）。
+    assert.ok(status.outbox, '要带发件箱盘点');
+    assert.equal(status.outbox.pending, 0);
+    // 全文不能出现令牌相关的内容。
+    assert.equal(/"token"\s*:/.test(JSON.stringify(status)), false);
+  });
+  } finally {
+    restore();
+  }
+});
+
+test('POST /identity/token：绑定后 status 里只有 8 位前缀，令牌文件是 0600，原文哪里都不落', async () => {
+  await withPlugin(async ({ call, ctx, dataDir }) => {
+    const token = `cs-sync-${'a1b2c3d4'.repeat(6)}`;
+    stubTokenVerify(ctx);
+    const bound = await call('POST', '/identity/token', {
+      token,
+      label: '前台电脑',
+      fingerprint: 'ab12cd34',
+      baseUrl: 'https://cs.example.com',
+    });
+    assert.equal(bound.status, 200);
+    assert.equal(bound.payload.data.bound, true);
+    assert.equal(bound.payload.data.fingerprint, 'ab12cd34');
+    assert.match(bound.payload.data.installationId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+
+    const status = (await call('GET', '/sync/status')).payload.data;
+    assert.equal(status.tokenHint.length, 8, '只给 8 位前缀');
+    assert.equal(status.credentialPresent, true);
+    assert.equal(status.fingerprint, 'ab12cd34');
+    assert.equal(status.label, '前台电脑');
+    assert.ok(status.installationId);   
+    // 响应体里绝不能出现令牌原文或完整哈希。
+    const serialized = JSON.stringify(status);
+    assert.equal(serialized.includes(token), false);
+    assert.equal(serialized.includes('a1b2c3d4a1b2'), false);
+
+    // 令牌文件：放在 dataDir/sync/ 下，权限 0600（只有本人可读）。
+    const file = path.join(dataDir, 'sync', 'credential.json');
+    assert.ok(fs.existsSync(file), '令牌要落到单独的文件里，而不是 settings.json');
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(saved.token, token);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    }
+    // settings.json 里也不能有令牌原文（它会被导出/复制）。
+    const settingsFile = path.join(dataDir, 'settings.json');
+    assert.equal(fs.readFileSync(settingsFile, 'utf8').includes(token), false);
+  });
+});
+
+test('POST /identity/token：空令牌/太短的令牌 400；缺控制台令牌 403', async () => {
+  await withPlugin(async ({ call }) => {
+    const empty = await call('POST', '/identity/token', {});
+    assert.equal(empty.status, 400);
+    assert.match(empty.payload.error.message, /token/);
+    const short = await call('POST', '/identity/token', { token: 'abc' });
+    assert.equal(short.status, 400);
+    assert.match(short.payload.error.message, /太短/);
+    const forbidden = await call('POST', '/identity/token', { token: 'x'.repeat(32) }, { withToken: false });
+    assert.equal(forbidden.status, 403, '绑定令牌是写动作，必须过控制台令牌校验');
+  });
+});
+
+
+test('POST /identity/token：不填地址也能绑定 —— 用出厂默认平台，并先向它验一次令牌', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    // 默认地址是真实域名，测试里绝不能真的打出去：装一个只记录 URL 的假 fetch。
+    const seen = [];
+    ctx.pluginRuntime.fetch = async (url) => {
+      seen.push(String(url));
+      return { status: 200, ok: true, text: async () => JSON.stringify({ agents: [{ name: '小林' }], unbound: {} }) };
+    };
+    const res = await call('POST', '/identity/token', { token: 'k'.repeat(40) });
+    assert.equal(res.status, 200, '默认地址应当让「只粘令牌」这一条路走得通');
+    assert.equal(seen.length, 1);
+    assert.match(seen[0], /^https:\/\/yanosaku-admin\.pages\.dev\/api\/cs-usage\/agents\?/);
+    const settings = (await call('GET', '/settings')).payload.data.settings;
+    assert.equal(settings.sync.baseUrl, DEFAULT_SYNC_BASE_URL, '默认地址要落进设置');
+    assert.equal(settings.sync.enabled, true);
+  });
+});
+
+test('POST /identity/token：先验证再落盘 —— 平台 401 当场报「令牌无效或已被撤销」，不留半截状态', async () => {
+  await withPlugin(async ({ call, ctx, dataDir }) => {
+    ctx.pluginRuntime.fetch = async () => ({ status: 401, ok: false, text: async () => '{"error":"unauthorized"}' });
+    const res = await call('POST', '/identity/token', { token: 'k'.repeat(40), baseUrl: 'https://cs.example.com' });
+    assert.equal(res.status, 400);
+    assert.match(res.payload.error.message, /令牌无效或已被撤销/);
+    // 不留半截状态：没 tokenHash、没令牌文件、仍然 unbound。
+    const status = (await call('GET', '/sync/status')).payload.data;
+    assert.equal(status.tokenHint, null);
+    assert.equal(status.credentialPresent, false);
+    assert.equal(status.identity.operatorKind, 'unbound');
+    assert.equal(fs.existsSync(path.join(dataDir, 'sync', 'credential.json')), false);
+  });
+});
+
+test('POST /identity/token：平台连不上时明确说「连不上」，不假装绑定成功', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    ctx.pluginRuntime.fetch = async () => {
+      throw new Error('ECONNREFUSED');
+    };
+    const res = await call('POST', '/identity/token', { token: 'k'.repeat(40), baseUrl: 'https://cs.example.com' });
+    assert.equal(res.status, 400);
+    assert.match(res.payload.error.message, /连不上平台/);
+    const status = (await call('GET', '/sync/status')).payload.data;
+    assert.equal(status.credentialPresent, false);
+  });
+});
+
+test('POST /identity/token：绑定成功即启用、记住平台地址，并把平台返回的客服名当 label', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    stubTokenVerify(ctx, { agents: [{ name: '小林', sessions: 0 }], unbound: {} });
+    const bound = await call('POST', '/identity/token', { token: 'k'.repeat(40), baseUrl: 'https://cs.example.com/' });
+    assert.equal(bound.status, 200);
+    assert.equal(bound.payload.data.verified, true);
+    const settings = (await call('GET', '/settings')).payload.data.settings;
+    assert.equal(settings.sync.enabled, true, '绑定即启用，否则一条都不会发');
+    assert.equal(settings.sync.baseUrl, 'https://cs.example.com', '末尾斜杠被规范化掉');
+    assert.equal(settings.sync.label, '小林');
+    const status = (await call('GET', '/sync/status')).payload.data;
+    assert.equal(status.identity.operatorKind, 'token');
+    assert.match(status.identity.operatorId, /^ag_[0-9a-f]{12}$/);
+  });
+});
+
+test('DELETE /identity/token：解绑同时停用同步，避免每拍都撞一次「没有令牌」', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    stubTokenVerify(ctx);
+    await call('POST', '/identity/token', { token: 'm'.repeat(40), baseUrl: 'https://cs.example.com' });
+    await call('DELETE', '/identity/token');
+    const settings = (await call('GET', '/settings')).payload.data.settings;
+    assert.equal(settings.sync.enabled, false);
+  });
+});
+
+test('DELETE /identity/token：解绑后派生字段与令牌文件一起清掉', async () => {
+  await withPlugin(async ({ call, ctx, dataDir }) => {
+    stubTokenVerify(ctx);
+    await call('POST', '/identity/token', { token: 'z'.repeat(32), baseUrl: 'https://cs.example.com' });
+    const bound = (await call('GET', '/sync/status')).payload.data;
+    assert.ok(bound.installationId);
+
+    const removed = await call('DELETE', '/identity/token');
+    assert.equal(removed.status, 200);
+    assert.equal(removed.payload.data.bound, false);
+    assert.equal(removed.payload.data.removedFile, true);
+    const after = (await call('GET', '/sync/status')).payload.data;
+    assert.equal(after.tokenHint, null);
+    assert.equal(after.credentialPresent, false);
+    assert.equal(after.installationId, null, '解绑后不再声称自己是哪个实例');
+    assert.equal(fs.existsSync(path.join(dataDir, 'sync', 'credential.json')), false);
+  });
+});
+
+test('POST /sync/now：没开同步时如实返回 skipped，不偷偷发请求', async () => {
+  await withPlugin(async ({ call }) => {
+    const res = await call('POST', '/sync/now', {});
+    assert.equal(res.status, 200);
+    assert.equal(res.payload.data.ok, false);
+    assert.equal(res.payload.data.skipped, 'disabled');
+    // 顺手把状态带上：界面点完不需要再拉一次。
+    assert.equal(res.payload.data.status.enabled, false);
+  });
+});
+
+test('POST /sync/now 与 /identity/token 都要控制台令牌（写动作一律 403）', async () => {
+  await withPlugin(async ({ call }) => {
+    assert.equal((await call('POST', '/sync/now', {}, { withToken: false })).status, 403);
+    assert.equal((await call('DELETE', '/identity/token', undefined, { withToken: false })).status, 403);
+    // 读接口 /sync/status 不设防：界面轮询不该每次都过鉴权。
+    assert.equal((await call('GET', '/sync/status', undefined, { withToken: false })).status, 200);
+  });
+});
+
+test('/meta 的能力位与前端契约完全一致（防止两边各起一个名字）', async () => {
+  await withPlugin(async ({ call }) => {
+    const meta = (await call('GET', '/meta')).payload.data;
+    // 契约来源就是前端自己那份表：直接从 main.js 里抠出来，避免这里再抄一遍。
+    const assetsDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets');
+    const source = fs.readFileSync(path.join(assetsDir, 'js', 'main.js'), 'utf8');
+    const block = /const HOST_CONTRACT = \{([\s\S]*?)\n\};/.exec(source);
+    assert.ok(block, 'main.js 里应当有 HOST_CONTRACT');
+    const list = (key) => {
+      const found = new RegExp(key + ': \\[([^\\]]*)\\]').exec(block[1]);
+      assert.ok(found, 'HOST_CONTRACT 缺少 ' + key);
+      return [...found[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+    };
+    // 能力位：后端少一个，页面顶部就会一直提示「后端还是旧版本」。
+    for (const capability of list('capabilities')) {
+      assert.ok(meta.capabilities.includes(capability), '/meta 缺少能力位 ' + capability + '（前端会提示后端是旧版本）');
+    }
+    // 渠道：后端少一个，那个渠道在巡逻页整块消失。
+    for (const channel of list('channels')) {
+      assert.ok(meta.dimensions.channels.includes(channel), '/meta 缺少渠道 ' + channel);
+    }
+    for (const key of list('metaKeys')) assert.ok(key in meta, '/meta 缺少 ' + key);
+    const health = (await call('GET', '/health')).payload.data;
+    for (const cli of list('healthClis')) {
+      assert.equal(typeof health.clis[cli]?.enabled, 'boolean', '/health 缺少 clis.' + cli + '.enabled');
+    }
+    assert.equal(typeof health.sync, 'object', '/health 要有 sync 摘要');
+    const status = (await call('GET', '/sync/status')).payload.data;
+    for (const key of ['enabled', 'configured', 'baseUrl', 'identity', 'outbox', 'credentialPresent']) {
+      assert.ok(key in status, '/sync/status 缺少 ' + key);
+    }
+  });
+});
+
+test('未绑定操作者时，写操作的审计事件记的是 unbound（不是「按控制台令牌编一个」）', async () => {
+  const restore = isolateGlobalSyncSettings();
+  try {
+    await withPlugin(async ({ call, token }) => {
+      await call('POST', '/queue', { subject: '同步身份测试', channel: 'mail', kind: 'message' });
+      const activity = (await call('GET', '/activity?kind=ticket')).payload.data;
+      const created = activity.items.find((item) => item.detail?.action === 'created');
+      assert.ok(created, '要能读到刚才那条审计');
+      // 控制台令牌是设备级的：同机三个人共用。拿它派生操作者会把三个人记成一个人，
+      // 所以没绑同步令牌时就老老实实写 unbound —— 宁可说「不知道是谁」，也不能记错成谁。
+      assert.equal(created.operatorKind, 'unbound');
+      assert.equal(created.operatorId, 'unbound');
+      assert.equal(created.operatorId.includes(token.slice(0, 6)), false, '不能把控制台令牌塞进审计');
+    });
+  } finally {
+    restore();
+  }
+});
+
+test('绑定同步令牌后，写操作的审计事件带该操作者的 operatorId（ag_ + tokenHash 前 12 位）', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    const syncToken = `cs-sync-${'deadbeef'.repeat(5)}`;
+    stubTokenVerify(ctx);
+    const bound = await call('POST', '/identity/token', { token: syncToken, baseUrl: 'https://cs.example.com' });
+    assert.equal(bound.status, 200);
+    const expected = `ag_${bound.payload.data.status.identity.operatorId.slice(3)}`;
+    assert.match(expected, /^ag_[0-9a-f]{12}$/);
+
+    await call('POST', '/queue', { subject: '绑定后的身份测试', channel: 'mail', kind: 'message' });
+    const activity = (await call('GET', '/activity?kind=ticket')).payload.data;
+    const created = activity.items.find((item) => item.detail?.action === 'created');
+    assert.ok(created);
+    assert.equal(created.operatorKind, 'token');
+    assert.equal(created.operatorId, expected, '身份来自 tokenHash，而不是这次请求的设备令牌');
+    // 令牌原文（无论哪一把）都不能落进审计。
+    assert.equal(JSON.stringify(created).includes(syncToken), false);
+    assert.equal(JSON.stringify(created).includes(ctx.pluginRuntime.token.slice(0, 8)), false);
+  });
+});
+
+test('POST /settings 只提交 sync.baseUrl：令牌绑定（tokenHash/installationId）不能被抹掉', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    const syncToken = `cs-sync-${'cafebabe'.repeat(4)}`;
+    stubTokenVerify(ctx);
+    const bound = await call('POST', '/identity/token', { token: syncToken, label: '前台电脑', baseUrl: 'https://cs.example.com' });
+    const before = bound.payload.data.status;
+    assert.ok(before.installationId);
+    assert.ok(before.tokenHint);
+
+    // 设置页「填上平台地址」：只提交这一个键。
+    const saved = await call('POST', '/settings', { sync: { baseUrl: 'https://cs.example.com/api' } });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.payload.data.settings.sync.baseUrl, 'https://cs.example.com/api');
+
+    const after = (await call('GET', '/sync/status')).payload.data;
+    assert.equal(after.baseUrl, 'https://cs.example.com/api', '地址确实写进去了');
+    assert.equal(after.tokenHint, before.tokenHint, '「填完地址，令牌就变未绑定」这条 bug 不能再出现');
+    assert.equal(after.credentialPresent, true, '令牌文件还在');
+    assert.equal(after.installationId, before.installationId, '安装实例 id 不能被设置页抹掉');
+    assert.equal(after.label, '前台电脑');
+    assert.equal(after.missing.includes('token'), false, '令牌不该变成「缺失」');
+  });
+});
+
+test('POST /settings 里带了 tokenHash / installationId 也一律忽略（身份只能经 /identity/token 改）', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    const syncToken = `cs-sync-${'01234567'.repeat(4)}`;
+    stubTokenVerify(ctx);
+    const bound = (await call('POST', '/identity/token', { token: syncToken, baseUrl: 'https://cs.example.com' })).payload.data.status;
+    const forgedHash = 'b'.repeat(64);
+    const forgedInstall = '22222222-2222-4222-8222-222222222222';
+
+    await call('POST', '/settings', {
+      sync: { tokenHash: forgedHash, fingerprint: 'ffffffff', installationId: forgedInstall, label: '别人的电脑' },
+    });
+
+    const after = (await call('GET', '/sync/status')).payload.data;
+    assert.equal(after.tokenHint, bound.tokenHint, 'tokenHash 不能被设置页改写');
+    assert.equal(after.fingerprint, bound.fingerprint);
+    assert.equal(after.installationId, bound.installationId, 'installationId 只能由服务端首次生成');
+    assert.notEqual(after.installationId, forgedInstall);
+    // label 跟着令牌走（绑定时用平台校验回来的客服名填），设置页改不了。
+    assert.equal(after.label, bound.label);
+    assert.notEqual(after.label, '别人的电脑');
+    // 身份没被伪造：写一条操作，审计里仍然是原来那个操作者。
+    await call('POST', '/queue', { subject: '伪造身份测试', channel: 'mail', kind: 'message' });
+    const created = (await call('GET', '/activity?kind=ticket')).payload.data.items.find(
+      (item) => item.detail?.action === 'created',
+    );
+    assert.equal(created.operatorId, bound.identity.operatorId);
+  });
+});
+
+/* ── 客服用量的服务端代理（GET /agents，task-6）─────────────────────────────────
+ * 页面在 DSH 源上，平台是另一个站、会话 cookie 是 SameSite=Strict —— 页面直连平台一定拿不到数据。
+ * 所以由 Host 半拿着设备令牌在服务端转发。四种「拿不到」必须各自说清（都返回 200，页面据此画提示）：
+ * 没配齐 / 令牌失效 / 平台挂了 / 网络断了。
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+/** 造一个假的平台 fetch：记下每次调用的 url 与 headers，按脚本返回。 */
+function fakePlatformFetch(script) {
+  const calls = [];
+  const fetchImpl = async (url, options = {}) => {
+    calls.push({ url, options });
+    const step = script[calls.length - 1] ?? script[script.length - 1];
+    if (step && step.thrown) throw new Error('ECONNREFUSED');
+    const body = step?.body === undefined ? '' : JSON.stringify(step.body);
+    return {
+      status: step?.status ?? 200,
+      ok: (step?.status ?? 200) >= 200 && (step?.status ?? 200) < 300,
+      text: async () => body,
+    };
+  };
+  return { calls, fetchImpl };
+}
+
+/** 把插件配成「同步已开 + 已绑令牌」的样子，并换上假 fetch。 */
+async function wirePlatform(call, ctx, script) {
+  const fake = fakePlatformFetch(script);
+  const runtime = ctx.pluginRuntime;
+  // 绑定这一步本身会先验证令牌，所以先装一个必定 200 的桩；绑定完成后再换成脚本化的假平台。
+  stubTokenVerify(ctx);
+  const bound = await call('POST', '/identity/token', {
+    token: 'cs-device-token-0123456789',
+    label: '前台电脑',
+    baseUrl: 'https://qr.example.com',
+  });
+  assert.equal(bound.status, 200);
+  // 生产里 createSync 会读 runtime.fetch（没有就兜到全局 fetch）；测试注入一个假的，
+  // 代理与同步心跳都走它 —— 一次都不能真的打到外网。
+  runtime.fetch = fake.fetchImpl;
+  return fake;
+}
+
+test('GET /agents：没配同步时返回 configured:false 与能照着做的原因（不抛 4xx）', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    const res = await call('GET', '/agents');
+    assert.equal(res.status, 200, '这是读接口：没配齐也要答得出来，页面据此画提示');
+    assert.equal(res.payload.data.configured, false);
+    assert.equal(typeof res.payload.data.reason, 'string');
+    assert.match(res.payload.data.reason, /同步还没有开启/);
+    // 默认窗口近 30 天：没配也要说清「本来要看哪一段」。
+    assert.match(res.payload.data.from, /^\d{4}-\d{2}-\d{2}$/);
+    assert.match(res.payload.data.to, /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal(ctx.spawns.length, 0, '取平台数据不该碰任何子进程');
+  });
+});
+
+test('GET /agents：配好了就把平台结果原样透传，并带上 fetchedAt 与本次窗口', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    const fake = await wirePlatform(call, ctx, [
+      {
+        status: 200,
+        body: {
+          filters: { from: '2026-10-01', to: '2026-10-15' },
+          time_zone: 'Asia/Shanghai',
+          agents: [{ agent_id: 'sa_1', agent_name: '张三', sessions: 3, input_tokens: 100 }],
+          unbound: { sessions: 1, input_tokens: 5 },
+        },
+      },
+    ]);
+    const res = await call('GET', '/agents?from=2026-10-01&to=2026-10-15');
+    assert.equal(res.status, 200);
+    const data = res.payload.data;
+    assert.equal(data.configured, true);
+    assert.equal(data.time_zone, 'Asia/Shanghai', '平台的时区原样透传');
+    assert.deepEqual(data.agents, [{ agent_id: 'sa_1', agent_name: '张三', sessions: 3, input_tokens: 100 }]);
+    assert.deepEqual(data.unbound, { sessions: 1, input_tokens: 5 });
+    assert.equal(data.from, '2026-10-01');
+    assert.equal(data.to, '2026-10-15');
+    assert.match(data.fetchedAt, /^\d{4}-\d{2}-\d{2}T/);
+    // 转发细节：打的是平台的新路径，带 Bearer 设备令牌。
+    assert.equal(fake.calls.length, 1);
+    assert.match(fake.calls[0].url, /^https:\/\/qr\.example\.com\/api\/cs-usage\/agents\?from=2026-10-01&to=2026-10-15$/);
+    assert.equal(fake.calls[0].options.headers.authorization, 'Bearer cs-device-token-0123456789');
+    assert.equal(fake.calls[0].options.method, 'GET');
+    // 令牌原文不能出现在响应里（这是给页面看的）。
+    assert.equal(JSON.stringify(res.payload).includes('cs-device-token'), false);
+  });
+});
+
+test('GET /agents：参数只认 YYYY-MM-DD，非法值当没给（默认近 30 天），倒着的窗口自动对调', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    const fake = await wirePlatform(call, ctx, [{ status: 200, body: { agents: [], unbound: {}, time_zone: 'Asia/Shanghai' } }]);
+    const bad = await call('GET', '/agents?from=yesterday&to=2026-02-31');
+    assert.equal(bad.payload.data.configured, true);
+    assert.equal(bad.payload.data.days, 30, '非法参数回落到默认 30 天窗口');
+    assert.notEqual(bad.payload.data.to, '2026-02-31', '不存在的日期不许透传给平台');
+    const reversed = await call('GET', '/agents?from=2026-10-20&to=2026-10-01');
+    assert.equal(reversed.payload.data.from, '2026-10-01');
+    assert.equal(reversed.payload.data.to, '2026-10-20');
+    assert.equal(reversed.payload.data.days, 20);
+    assert.match(fake.calls[1].url, /from=2026-10-01&to=2026-10-20$/);
+  });
+});
+
+test('GET /agents：平台 401 → authorized:false，并把同步标成停用（与心跳 401 同一口径）', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    await wirePlatform(call, ctx, [{ status: 401, body: { error: 'unauthorized' } }]);
+    const res = await call('GET', '/agents');
+    assert.equal(res.status, 200);
+    assert.equal(res.payload.data.configured, true);
+    assert.equal(res.payload.data.authorized, false);
+    assert.match(res.payload.data.reason, /令牌已失效/);
+
+    // 同步被标成停用：设置层关掉，/sync/status 立刻看得到原因。
+    const settings = (await call('GET', '/settings')).payload.data.settings;
+    assert.equal(settings.sync.enabled, false, '令牌失效就该停用，不然下一拍还要再撞一次');
+    assert.match(settings.sync.lastError, /令牌已失效/);
+    const status = (await call('GET', '/sync/status')).payload.data;
+    assert.equal(status.enabled, false);
+    assert.match(status.lastError, /令牌已失效/);
+    // 审计里留一笔（kind=sync, code=401），但不含令牌。
+    const activity = (await call('GET', '/activity?kind=sync')).payload.data;
+    const entry = activity.items.find((item) => item.name === 'agents');
+    assert.ok(entry, '要留一条同步审计');
+    assert.equal(entry.code, 401);
+    assert.equal(JSON.stringify(entry).includes('cs-device-token'), false);
+  });
+});
+
+test('GET /agents：平台 5xx / 网络错误 → error:true，不抛、不把页面弄成 500', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    await wirePlatform(call, ctx, [{ status: 503 }]);
+    const fiveHundred = await call('GET', '/agents');
+    assert.equal(fiveHundred.status, 200);
+    assert.equal(fiveHundred.payload.data.configured, true);
+    assert.equal(fiveHundred.payload.data.error, true);
+    assert.match(fiveHundred.payload.data.reason, /平台暂时不可用/);
+    assert.equal(fiveHundred.payload.data.status, 503);
+
+    // 网络层直接抛（DNS/连接被拒/超时 abort）：同样只回报，不往上抛。
+    ctx.pluginRuntime.fetch = fakePlatformFetch([{ thrown: true }]).fetchImpl;
+    const network = await call('GET', '/agents');
+    assert.equal(network.status, 200);
+    assert.equal(network.payload.data.error, true);
+    assert.match(network.payload.data.reason, /网络不通或超时/);
+  });
+});
+
+test('GET /agents：平台回了 HTML（错误页）也不当数据透传', async () => {
+  await withPlugin(async ({ call, ctx }) => {
+    await wirePlatform(call, ctx, []);
+    ctx.pluginRuntime.fetch = async () => ({ status: 200, ok: true, text: async () => '<html>oops</html>' });
+    const res = await call('GET', '/agents');
+    assert.equal(res.status, 200);
+    assert.equal(res.payload.data.error, true);
+    assert.equal('agents' in res.payload.data, false, '不是 JSON 就不能当汇总数据');
+  });
+});
+
+test('parseDayParam / resolveAgentsRange / beijingDay：窗口口径只有一处', () => {
+  assert.equal(parseDayParam('2026-10-30'), '2026-10-30');
+  assert.equal(parseDayParam('2026-02-31'), null, '格式对但日子不存在，必须拒绝');
+  assert.equal(parseDayParam('2026/10/30'), null);
+  assert.equal(parseDayParam(''), null);
+  assert.equal(parseDayParam(undefined), null);
+  const range = resolveAgentsRange(new URLSearchParams(), new Date('2026-10-30T16:30:00Z'));
+  assert.equal(range.to, '2026-10-31', '北京时间已经是第二天');
+  assert.equal(range.days, 30);
+  assert.equal(resolveAgentsRange(new URLSearchParams('from=2026-10-01&to=2026-10-01')).days, 1, '同一天算 1 天');
+  assert.equal(beijingDay(new Date('2026-10-30T17:00:00Z')), '2026-10-31');
+  assert.equal(beijingDay(new Date('2026-10-30T15:59:00Z')), '2026-10-30');
+});
 test('TEMU 渠道：已启用 —— 两个 platformName 都认，校准位如实说「只校准到登录」', async () => {
   await withPlugin(async ({ call, ctx }) => {
     ctx.fake.storeRows.push(

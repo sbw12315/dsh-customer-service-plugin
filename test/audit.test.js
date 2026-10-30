@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { UNBOUND_OPERATOR_ID, operatorIdOfHash, withOperator } from '../lib/identity.js';
 import { clampDetail, createAuditStore, dayKey } from '../lib/store/audit.js';
 
 /** 建一个一次性数据目录。 */
@@ -136,3 +137,83 @@ test('超长事件被压到单行上限之内', () => {
   const parsed = JSON.parse(raw.trim());
   assert.equal(parsed.detail.truncated, true);
 });
+
+/* ── 身份：每条审计事件都要能回答「这是谁干的」 ───────────────────────────────
+ * 身份由 lib/identity.js 补在**顶层**（operatorId / operatorKind），detail 一个字段都不动 ——
+ * detail 的「绝不写正文/主题/收件人/令牌」这条硬约束靠它保持。
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/**
+ * 从审计存储里读回最新落盘的那条记录（读日分片，最新在前）。
+ * @param {object} audit - createAuditStore 的返回值。
+ * @returns {object} 记录。
+ */
+function lastRecord(audit) {
+  return audit.readRange({ limit: 1 }).items[0];
+}
+
+test('withOperator 补出的身份落在顶层，且不含令牌原文', () => {
+  const token = 'sk-test-0123456789abcdef';
+  const event = { kind: 'ticket', name: 'q_1', ok: true, detail: { action: 'created', channel: 'amazon' } };
+  const enriched = withOperator(event, { settings: { sync: { tokenHash: 'f'.repeat(64) } } });
+  assert.equal(enriched.operatorKind, 'token');
+  // 身份来自 tokenHash 前 12 位（不是控制台令牌，也不是令牌原文）。
+  assert.equal(enriched.operatorId, operatorIdOfHash('f'.repeat(64)));
+  assert.equal(enriched.operatorId, `ag_${'f'.repeat(12)}`);
+  assert.deepEqual(enriched.detail, event.detail, 'detail 原样不动');
+  // 整条记录里不能出现任何令牌形态。
+  assert.equal(JSON.stringify(enriched).includes(token), false);
+  assert.equal(JSON.stringify(enriched).includes('sk-test'), false);
+});
+
+test('审计事件落盘后带 operatorId/operatorKind，且仍然不含敏感字段', () => {
+  const dir = tempDir();
+  const audit = createAuditStore({ dir, timezone: 'UTC', logger: silent });
+  // 模拟 index.js 里的那层包装：audit.append(withOperator(event, runtime))。
+  const runtime = { settings: { sync: { tokenHash: 'a'.repeat(64) } } };
+  audit.append(
+    withOperator(
+      {
+        at: '2026-10-04T00:00:00.000Z',
+        kind: 'draft',
+        name: 'd_1',
+        ok: true,
+        detail: { action: 'created', platform: 'amazon', length: 120 },
+      },
+      runtime,
+    ),
+  );
+  const record = lastRecord(audit);
+  assert.equal(record.operatorKind, 'token');
+  assert.equal(record.operatorId, `ag_${'a'.repeat(12)}`);
+  // 审计的既有形状不变：身份只是**追加**的顶层字段。
+  assert.deepEqual(Object.keys(record).sort(), [
+    'at',
+    'code',
+    'day',
+    'detail',
+    'durationMs',
+    'errorKind',
+    'kind',
+    'name',
+    'ok',
+    'operatorId',
+    'operatorKind',
+    'tz',
+  ]);
+  // 「不含敏感字段」照旧成立：detail 是白名单，身份里也只有一个不可逆短标识。
+  const serialized = JSON.stringify(record);
+  for (const needle of ['subject', 'body', 'to', 'from', 'token', 'password', 'cookie']) {
+    assert.equal(serialized.includes(`"${needle}":`), false, `审计里不该出现 ${needle}`);
+  }
+});
+
+test('没有绑定的机器：审计事件带 unbound 身份，而不是干脆没有这个字段', () => {
+  const dir = tempDir();
+  const audit = createAuditStore({ dir, timezone: 'UTC', logger: silent });
+  audit.append(withOperator({ at: '2026-10-04T00:00:00.000Z', kind: 'cli', name: 'ziniao', ok: true }, {}));
+  const record = lastRecord(audit);
+  assert.equal(record.operatorId, UNBOUND_OPERATOR_ID);
+  assert.equal(record.operatorKind, 'unbound');
+});
+

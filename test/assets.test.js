@@ -185,7 +185,26 @@ test('客服用量页接进工作台：路由、懒加载、render 契约一条�
   for (const days of ["'7'", "'14'", "'30'"]) {
     assert.ok(page.includes(`value: ${days}`), `缺 ${days} 天这一档窗口`);
   }
-  assert.match(page, /get\('\/agents'/, '数据来自插件侧的 GET /agents');
+  // 取数必须走**插件自己的代理**：控制台在 DSH 源、平台在另一个站，平台会话 cookie 是
+  // SameSite=Strict，跨站 fetch 既带不上 cookie 也没有 CORS 头 —— 直连永远拿不到数据。
+  assert.match(page, /get\('\/agents'/, '数据来自插件代理 GET /agents');
+  assert.equal(/cs-usage\/agents/.test(page), false, '不能再直连平台接口');
+  assert.equal(/\bfetch\(/.test(page), false, '这一页不该自己发跨站请求（一律走 api.js）');
+  // 四种形状（都是 HTTP 200）都要认：没配置 / 令牌失效 / 平台不可用 / 正常。
+  assert.match(page, /configured === false/, '要认「没配置」');
+  assert.match(page, /authorized === false/, '要认「令牌失效」');
+  assert.match(page, /error === true/, '要认「平台暂时不可用」');
+  assert.match(page, /filters/, '正常形状里带 from/to');
+  for (const kind of ['unconfigured', 'unauthorized', 'error']) {
+    assert.ok(page.includes(`${kind}: {`), `缺「${kind}」这一种形状的提示文案`);
+  }
+  // 未绑定设备在平台侧是**一个对象**，不是数组；摊平时不能把它丢掉。
+  assert.match(page, /function flattenUnbound\(/, '要有把 unbound 摊平成数组的那一步');
+  // CSV 必须在浏览器里生成，不依赖平台的 CSV 路由（那条要平台登录态，跨站拿不到）。
+  assert.match(page, /new Blob\(/, 'CSV 用 Blob 在本地生成');
+  assert.equal(/agents\.csv/.test(page), false, '不能依赖平台的 CSV 路由');
+  // 客服名在平台那边叫 name，CSV 表头那列叫「客服」：只按 row.label 取会导出一整列空白。
+  assert.match(page, /column\.key === 'label'\) return csvCell\(agentName\(row\)\)/, 'CSV 的客服列要认 name / label 两种字段名');
   assert.match(page, /导出 CSV/, '要有 CSV 导出按钮');
   // 不写 innerHTML：这一页渲染的全是平台回传的客服名与设备名。
   assert.equal(/innerHTML/.test(page), false, 'page-agents.js 不能写 innerHTML');
@@ -196,10 +215,14 @@ test('设置页有「身份与同步」：令牌只进不回显，三个动作�
   assert.match(text, /function identityCard\(/, '要有「身份与同步」那张卡');
   assert.match(text, /card\('身份与同步'/, '卡片标题固定');
   // 绑定 / 解绑 / 立即同步：路径写死在这里，服务端改了接口这里必须跟着改。
-  assert.match(text, /post\('\/identity\/token'/, '绑令牌走 POST /identity/token');
+  // 绑定用 call() 而不是 post()：它要单独指定更长的超时（服务端会先向平台验一次令牌）。
+  assert.match(text, /call\('POST', '\/identity\/token'/, '绑令牌走 POST /identity/token');
   assert.match(text, /del\('\/identity\/token'\)/, '解绑走 DELETE /identity/token');
   assert.match(text, /post\('\/sync\/now'/, '立即同步走 POST /sync/now');
   assert.match(text, /get\('\/sync\/status'\)/, '同步状态来自 GET /sync/status');
+  // 平台地址**不能**走 POST /settings：applySettings 对 sync 是整块替换，提交 { sync: { baseUrl } }
+  // 会把 tokenHash / installationId 一起抹掉（表现为「填完地址，令牌就变未绑定」）。
+  assert.equal(/post\('\/settings', \{ sync:/.test(text), false, '不能从设置页整块写 settings.sync');
   assert.match(text, /'验证并绑定'/, '按钮文案');
   assert.match(text, /'解绑'/, '按钮文案');
   // 令牌输入框必须是密码框，且**不预填**：明文令牌一旦被写回 DOM，就等于把「只读指纹」
@@ -207,7 +230,12 @@ test('设置页有「身份与同步」：令牌只进不回显，三个动作�
   assert.match(text, /type: 'password'/, '令牌要输进密码框');
   assert.equal(/id: 'sync-token',[^}]*value: [^']/.test(text), false, '令牌输入框不能预填任何值');
   // 旧后端下不画这张卡：画一张全是「—」的卡只会让人以为是自己没配好。
-  assert.match(text, /if \(!sync\) return null;/, '没有 sync 数据就不画卡');
+  assert.match(text, /if \(!summary && !full\) return null;/, '没有 sync 数据就不画卡');
+  // 数据源：/sync/status 是字段全的那份，/health.sync 只是摘要，两份都要读。
+  assert.match(text, /health\?\.sync/, '要读 /health 里的同步摘要');
+  assert.match(text, /function reloadSync\(/, '要有单独重拉同步状态的入口');
+  // 全量状态失败不该拖垮整页设置：用 allSettled，不让 /sync/status 的失败冒成整页错误。
+  assert.match(text, /Promise\.allSettled/, '三个请求要各自成败，互不拖累');
 });
 
 test('客服用量页的样式追加在 app.css 末尾，只新增选择器', () => {

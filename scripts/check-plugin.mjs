@@ -153,11 +153,15 @@ line(metaOk, 'GET /api/meta 可用（含草稿与巡逻维度）', metaOk ? '' :
 line(statsOk, 'GET /api/stats 可用');
 line(queueOk, 'GET /api/queue 可用', queueOk ? `现有 ${queueTotal} 条工单` : '');
 line(patrolOk, 'GET /api/patrol 可用（一键巡逻）', patrolOk ? `识别到 ${patrolStores} 家亚马逊店铺` : '重启 DSH 后可用');
-line(
-  Boolean(meta.text) && Boolean(JSON.parse(meta.text).data?.patrol?.channels?.length),
-  '巡逻渠道已注册',
-  meta.text ? (JSON.parse(meta.text).data?.patrol?.channels ?? []).join('、') || '—' : '—',
-);
+// 已注册的巡逻渠道在 dimensions.channels 里；patrol.channels 是「这次要跑哪些」的目标勾选
+//（默认空数组），拿它判断「渠道都注册了吗」会永远报 ✗ —— 这两件事别再混在一起。
+let registered = [];
+try {
+  registered = JSON.parse(meta.text).data?.dimensions?.channels ?? [];
+} catch {
+  registered = [];
+}
+line(registered.length > 0, '巡逻渠道已注册', registered.join('、') || '—');
 line(draftsOk, 'GET /api/drafts 可用（草稿库）', draftsOk ? `现有 ${draftsTotal} 条草稿` : '重启 DSH 后可用');
 line(
   autoOk,
@@ -165,8 +169,59 @@ line(
   autoOk ? '按平台各设时刻与店铺' : '旧模块只有全局 enabled / times → 需要重启 DSH',
 );
 
+
+/* ── 前后端契约：能力位 / 身份同步 / 客服用量 ──────────────────────────────
+ * 只说「版本号一样」不够：这套功能同时改了前端契约（main.js 的 HOST_CONTRACT）与后端能力位，
+ * 两边不一致时页面顶部会写「后端还是旧版本」—— 而后端可能确实是最新的。所以这里逐条对照，
+ * 缺哪一条就说清缺在哪个接口，而不是给一句「接口对不上」。 */
+console.log('');
+console.log('前后端契约（身份与同步 / 客服用量）');
+let contractOk = true;
+const contractLine = (ok, label, detail) => {
+  if (!ok) contractOk = false;
+  line(ok, label, detail ?? '');
+};
+let claimed = [];
+try {
+  claimed = JSON.parse(meta.text).data?.capabilities ?? [];
+} catch {
+  claimed = [];
+}
+// 前端契约直接从 main.js 里抠，避免这里再抄一遍（抄的那份一定会漂）。
+const mainJs = await probe('/cs/js/main.js');
+let expected = [];
+const blockMatch = /const HOST_CONTRACT = \{([\s\S]*?)\n\};/.exec(mainJs.text ?? '');
+if (blockMatch) {
+  const found = /capabilities: \[([^\]]*)\]/.exec(blockMatch[1]);
+  expected = found ? [...found[1].matchAll(/'([^']+)'/g)].map((m) => m[1]) : [];
+}
+contractLine(expected.length > 0, '读到前端契约的能力位列表', expected.length ? expected.join('、') : '没读到 → 前端资源可能不是这一版');
+for (const capability of expected) {
+  contractLine(claimed.includes(capability), '能力位 ' + capability + ' 已由后端声明', claimed.includes(capability) ? '' : '后端缺少 → 重启 DSH 后仍未出现就是版本不一致');
+}
+const syncStatus = await probe('/cs/api/sync/status');
+let syncOk = false;
+try {
+  const data = JSON.parse(syncStatus.text).data;
+  syncOk = Boolean(data) && typeof data.enabled === 'boolean' && Boolean(data.identity) && Boolean(data.outbox);
+} catch {
+  syncOk = false;
+}
+contractLine(syncOk, 'GET /api/sync/status 可用', syncOk ? '' : '旧模块没有这条路由 → 需要重启 DSH');
+contractLine(Boolean(health.sync), '/health 带 sync 摘要', health.sync ? '' : '旧模块没有这个字段');
+const agents = await probe('/cs/api/agents');
+let agentsOk = false;
+try {
+  const data = JSON.parse(agents.text).data;
+  agentsOk = Boolean(data) && typeof data.configured === 'boolean';
+} catch {
+  agentsOk = false;
+}
+contractLine(agentsOk, 'GET /api/agents 可用（客服用量代理）', agentsOk ? '' : '旧模块没有这条路由 → 需要重启 DSH');
+
 console.log('');
 const verdict =
+  contractOk &&
   isNew &&
   fromSettings('ziniao') &&
   fromSettings('lark') &&

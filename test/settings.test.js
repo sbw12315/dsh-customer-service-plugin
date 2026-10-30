@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { mergeSyncSettings } from '../lib/index.js';
 import {
   DEFAULT_SETTINGS,
+  DEFAULT_SYNC_BASE_URL,
   MAIL_CHANNEL_ID,
   ensureDataDir,
   isChannelEnabled,
@@ -281,3 +283,105 @@ test('ensureDataDir 建好子目录并只补种缺失的出厂剧本', () => {
   assert.deepEqual(second.playbooks, []);
   assert.match(fs.readFileSync(target, 'utf8'), /"verified":true/);
 });
+
+/* ── 同步配置：逐键合并 + 服务端专属字段（task-1，lead 复核 #2） ──────────────────
+ * applySettings 对顶层是 `{...settings, ...patch}`，对 sync 这种整个对象一起提交的字段就是**整块替换**。
+ * 设置页只提交 `{ sync: { baseUrl } }` 会把 tokenHash / installationId 一起抹掉，
+ * 表现为「填完平台地址，令牌变未绑定」。所以 sync 必须和 patrol / cliPaths 一样逐键并；
+ * 另外 tokenHash / installationId 这类字段**不能让客户端写** —— 能写就能伪造身份。
+ * ──────────────────────────────────────────────────────────────────────────── */
+
+/** 一份「已经绑好了令牌」的 sync 配置。 */
+function boundSync() {
+  return {
+    enabled: true,
+    baseUrl: 'https://cs.example.com',
+    credentialFile: null,
+    installationId: '11111111-1111-4111-8111-111111111111',
+    supportAgentId: 'sa_1',
+    label: '前台电脑',
+    tokenHash: 'a'.repeat(64),
+    fingerprint: 'ab12cd34',
+    lastSuccessAt: null,
+    lastError: null,
+  };
+}
+
+test('mergeSyncSettings：只提交 baseUrl 时 tokenHash / installationId 仍然在', () => {
+  const merged = mergeSyncSettings(boundSync(), { baseUrl: 'https://new.example.com/api' });
+  assert.equal(merged.baseUrl, 'https://new.example.com/api', '提交的键生效');
+  assert.equal(merged.tokenHash, 'a'.repeat(64), '令牌绑定不能被顺手抹掉');
+  assert.equal(merged.installationId, '11111111-1111-4111-8111-111111111111');
+  assert.equal(merged.fingerprint, 'ab12cd34');
+  assert.equal(merged.supportAgentId, 'sa_1');
+  assert.equal(merged.label, '前台电脑');
+  assert.equal(merged.enabled, true, '没提交的开关保持原值');
+});
+
+test('mergeSyncSettings：只提交 enabled 时地址与令牌都还在', () => {
+  const merged = mergeSyncSettings(boundSync(), { enabled: false });
+  assert.equal(merged.enabled, false);
+  assert.equal(merged.baseUrl, 'https://cs.example.com');
+  assert.equal(merged.tokenHash, 'a'.repeat(64));
+});
+
+test('mergeSyncSettings：tokenHash / fingerprint / supportAgentId / label / installationId 一律忽略', () => {
+  const evil = {
+    tokenHash: 'b'.repeat(64),
+    fingerprint: 'ffffffff',
+    supportAgentId: 'someone-else',
+    label: '别人的电脑',
+    installationId: '22222222-2222-4222-8222-222222222222',
+  };
+  const merged = mergeSyncSettings(boundSync(), evil);
+  assert.equal(merged.tokenHash, 'a'.repeat(64), 'tokenHash 不能由客户端写（能写就能伪造身份）');
+  assert.equal(merged.fingerprint, 'ab12cd34');
+  assert.equal(merged.supportAgentId, 'sa_1');
+  assert.equal(merged.label, '前台电脑');
+  assert.equal(merged.installationId, '11111111-1111-4111-8111-111111111111', 'installationId 只由服务端生成');
+});
+
+test('mergeSyncSettings：类型不合法 / 不认识的键都忽略，保留旧值而不是清空', () => {
+  const base = boundSync();
+  // enabled 必须是布尔：字符串 'false' 不能把它当成「关」。
+  assert.equal(mergeSyncSettings(base, { enabled: 'false' }).enabled, true);
+  // baseUrl 必须是字符串：数字不能把地址清成空。
+  assert.equal(mergeSyncSettings(base, { baseUrl: 123 }).baseUrl, 'https://cs.example.com');
+  assert.equal(mergeSyncSettings(base, { baseUrl: '' }).baseUrl, '', '空串是**有意**清掉地址，要认');
+  // 不认识的键直接丢（不落进设置文件）。
+  const merged = mergeSyncSettings(base, { nope: 'x', polluted: true });
+  assert.equal('nope' in merged, false);
+  assert.equal('polluted' in merged, false);
+  // 坏输入不抛。
+  assert.equal(mergeSyncSettings(boundSync(), null).tokenHash, 'a'.repeat(64));
+  assert.equal(mergeSyncSettings(boundSync(), 'nope').tokenHash, 'a'.repeat(64));
+  const fromEmpty = mergeSyncSettings(null, { enabled: true });
+  assert.equal(fromEmpty.enabled, true);
+  assert.equal(fromEmpty.tokenHash, null);
+  assert.equal(fromEmpty.installationId, null);
+});
+
+test('mergeSyncSettings + normalizeSettings：合并结果经过白名单收敛后仍是合法设置', () => {
+  const merged = normalizeSettings({ sync: mergeSyncSettings(boundSync(), { baseUrl: 'https://x.example/' }) });
+  assert.equal(merged.sync.baseUrl, 'https://x.example', '末尾斜杠被 normalizeBaseUrl 去掉');
+  assert.equal(merged.sync.tokenHash, 'a'.repeat(64));
+  assert.equal(merged.sync.installationId, '11111111-1111-4111-8111-111111111111');
+});
+
+test('同步平台地址出厂就是填好的：一机一人部署不该每台手抄地址', () => {
+  // 默认值来自 lib/settings.js 的 DEFAULT_SYNC_BASE_URL（可用 DSH_CS_SYNC_URL 覆盖）。
+  assert.equal(DEFAULT_SETTINGS.sync.baseUrl, DEFAULT_SYNC_BASE_URL);
+  assert.match(DEFAULT_SYNC_BASE_URL, /^https:\/\//);
+  // 空 / 非法值都回落到默认：绑定令牌时只需要粘令牌这一件事。
+  assert.equal(normalizeSettings({}).sync.baseUrl, DEFAULT_SYNC_BASE_URL);
+  assert.equal(normalizeSettings({ sync: { baseUrl: '' } }).sync.baseUrl, DEFAULT_SYNC_BASE_URL);
+  assert.equal(normalizeSettings({ sync: { baseUrl: 'ftp://nope' } }).sync.baseUrl, DEFAULT_SYNC_BASE_URL);
+  // 显式给了合法地址就用给的（换部署 / 自建站）。
+  assert.equal(
+    normalizeSettings({ sync: { baseUrl: 'https://cs.example.com/' } }).sync.baseUrl,
+    'https://cs.example.com',
+  );
+  // 地址有默认值，但同步**不**因此自动打开：上报仍然要人显式绑定。
+  assert.equal(normalizeSettings({}).sync.enabled, false);
+});
+
