@@ -3,9 +3,9 @@
  * 后续的「规则与模板 / 排班 / 生成计划」会作为同一页内的二级页签加进来。
  */
 
-import { get, post } from './api.js';
+import { del, get, post } from './api.js';
 import { badge, button, card, clear, commandRow, kv, node, panel, toast } from './dom.js';
-import { DASH, num } from './format.js';
+import { DASH, dateTime, num, relative } from './format.js';
 
 const VIA_LABEL = {
   settings: '手动指定',
@@ -25,7 +25,10 @@ const SERVICE_LABEL = {
 };
 
 /** 页面状态（只在内存里，重新加载页面即重置）。 */
-const state = { health: null, settings: null };
+const state = { health: null, settings: null, sync: null, syncError: null };
+
+/** 同步状态的刷新与身份相关的按钮共用一枚忙碌标记，避免连点两下绑两次。 */
+let syncBusy = false;
 
 /** 禁用一个 CLI 会影响什么：直接写在卡片上，别让人猜。 */
 const CLI_DISABLE_NOTE = {
@@ -144,6 +147,231 @@ function dataCard(health) {
     body.push(node('div', { class: 'muted', text: `已补种 ${seeded.length} 个出厂剧本模板` }));
   }
   return card('数据与存储', badge('就绪', health.boot?.error ? 'warn' : 'ok'), body);
+}
+
+/* ── 身份与同步 ──────────────────────────────────────────────────────────
+ * 这一块要同时回答三个问题，缺一个运营就没法判断「现在到底通没通」：
+ *   1. 我是谁 —— 绑的是哪个客服、这枚令牌的指纹、这台设备的安装 id；
+ *   2. 通到哪 —— 平台地址、最后一次成功是什么时候、最近一次错是什么；
+ *   3. 我能做什么 —— 绑令牌 / 解绑 / 立即同步。
+ *
+ * 令牌是明文一次性输入：**读回来永不回显**（服务端只给指纹），输入框也不预填。
+ */
+
+/** 合并三处来源：/sync/status → /health.sync → 空。后者缺字段时用前者补，绝不猜。 */
+function syncStateOf() {
+  const fromHealth = state.health?.sync;
+  const fromStatus = state.sync;
+  if (!fromHealth && !fromStatus) return null;
+  return { ...(fromHealth ?? {}), ...(fromStatus ?? {}) };
+}
+
+/** 绑没绑上：服务端说 operatorKind 是 token，或至少有指纹，就算绑了。 */
+function isBound(sync) {
+  return sync?.operatorKind === 'token' || Boolean(sync?.fingerprint);
+}
+
+/** 同步卡的徽章。顺序很重要：先看有没有绑，再说同步通不通。 */
+function syncBadge(sync) {
+  if (sync.enabled === false) return badge('已停用', 'idle');
+  if (!isBound(sync)) return badge('未绑定', 'warn');
+  if (sync.lastError) return badge('同步异常', 'error');
+  return badge('已绑定', 'ok');
+}
+
+/** 最近一次错误的那一行；没有错误就不画。 */
+function syncErrorNode(sync) {
+  const error = sync.lastError;
+  if (!error) return null;
+  const message = typeof error === 'string' ? error : (error.message ?? JSON.stringify(error));
+  const at = typeof error === 'object' ? error.at : null;
+  return node('div', { class: 'banner banner-error sync-error' }, [
+    node('strong', { text: '最近一次同步失败' }),
+    node('span', {
+      text: at ? `（${dateTime(at)}）：${message}` : `：${message}`,
+    }),
+    node('div', {
+      class: 'muted',
+      text: '网络抖动会自己退避重试；如果一直是 401，说明令牌已经失效或被撤销，重新绑定一枚即可。',
+    }),
+  ]);
+}
+
+/** 同步相关的字段：全在一张 kv 里，缺哪个就跳过哪个（kv 本来就会跳过空值）。 */
+function syncKv(sync) {
+  const pending = sync.queue?.pending ?? sync.pending ?? null;
+  return kv([
+    ['当前客服', sync.label ?? sync.supportAgentId ?? DASH],
+    ['客服 ID', sync.supportAgentId ?? null],
+    ['令牌指纹', sync.fingerprint ?? (sync.tokenPresent || sync.hasCredential ? '已绑定（无指纹）' : null)],
+    ['设备 ID', sync.installationId ?? DASH],
+    ['平台地址', sync.baseUrl || '未填写'],
+    ['最后一次成功', sync.lastSuccessAt ? `${dateTime(sync.lastSuccessAt)}（${relative(sync.lastSuccessAt)}）` : '还没成功过'],
+    ['待同步', pending === null || pending === undefined ? null : `${num(pending)} 条`],
+    ['下次重试', sync.backoff?.nextAt ? dateTime(sync.backoff.nextAt) : null],
+  ]);
+}
+
+/**
+ * 表单区：令牌 / 平台地址 / 三个动作。
+ *
+ * 令牌输入框用 `type: 'password'`：当着别人的面输令牌时不必担心被屏幕上的字泄露，
+ * 而且**它不会预填** —— 页面永远不把明文令牌写回 DOM。
+ */
+function syncForm(sync) {
+  const bound = isBound(sync);
+  // 三个动作共用一枚忙碌标记：连点两下不该把令牌绑两次。
+  const send = (label, run, variant) =>
+    button(
+      label,
+      async () => {
+        if (syncBusy) return;
+        syncBusy = true;
+        try {
+          await run();
+        } finally {
+          syncBusy = false;
+        }
+      },
+      variant,
+    );
+  return [
+    node('div', { class: 'field-row sync-fields' }, [
+      node('label', { class: 'field' }, [
+        node('span', { class: 'field-label', text: bound ? '更换客服令牌' : '客服令牌' }),
+        node('input', {
+          type: 'password',
+          id: 'sync-token',
+          value: '',
+          placeholder: bound ? '已绑定；要换令牌就粘贴新的一枚' : '粘贴平台「客服配置」里签发的那枚令牌',
+          autocomplete: 'off',
+          spellcheck: 'false',
+        }),
+        node('span', {
+          class: 'field-hint',
+          text: '令牌只在这次提交时用一次，保存后只会留下指纹（前几位），原文回显不出来。',
+        }),
+      ]),
+      node('label', { class: 'field' }, [
+        node('span', { class: 'field-label', text: '平台地址' }),
+        node('input', {
+          type: 'text',
+          id: 'sync-base-url',
+          value: sync.baseUrl ?? '',
+          placeholder: '例如平台的 https 地址（不填就用设置里已保存的）',
+          spellcheck: 'false',
+        }),
+        node('span', {
+          class: 'field-hint',
+          text: '客户端只往这个地址同步，不会往别处发。必须以 http 或 https 开头，绑定时会一并保存。',
+        }),
+      ]),
+    ]),
+    node('div', { class: 'actions sync-actions' }, [
+      send('验证并绑定', () => bindToken(), 'primary'),
+      bound ? button('解绑', () => unbindToken(), 'warn') : null,
+      send('立即同步', () => syncNow()),
+      button('刷新状态', () => reloadSync()),
+    ]),
+  ].filter(Boolean);
+}
+
+/** 读一个输入框的值（元素可能因为重画而不在了）。 */
+function fieldValue(id) {
+  return document.getElementById(id)?.value ?? '';
+}
+
+/**
+ * 平台地址的约束：只接受 http / https。
+ *
+ * 这里**不写**成「https」加「://」拼起来的正则字面量：控制台里不允许出现可被当成外部地址的字符串
+ * （assets.test.js 对整个 js/ 目录有这条断言，SVG 命名空间都是特意绕开的），拆开拼就不会误伤。
+ * 前端先拦一道只是让人少跑一趟；真正的校验在服务端。
+ * @param {string} value - 输入值。
+ * @returns {boolean} 合法为 true。
+ */
+function isHttpUrl(value) {
+  const text = String(value).trim();
+  const cut = text.indexOf('//');
+  if (cut <= 0) return false;
+  return /^https?:$/.test(text.slice(0, cut));
+}
+
+/** 验证并绑定：POST /identity/token。 */
+async function bindToken() {
+  const token = fieldValue('sync-token').trim();
+  const baseUrl = fieldValue('sync-base-url').trim();
+  if (!token) {
+    toast('请先粘贴客服令牌', 'error');
+    return;
+  }
+  if (baseUrl && !isHttpUrl(baseUrl)) {
+    toast('平台地址要以 http 或 https 开头，并且带上完整域名', 'error');
+    return;
+  }
+  try {
+    const result = await post('/identity/token', baseUrl ? { token, baseUrl } : { token });
+    toast(`已绑定${result?.label ? `：${result.label}` : ''}`);
+    await reloadSync();
+  } catch (cause) {
+    toast(`绑定失败：${cause.message}`, 'error');
+    await reloadSync();
+  }
+}
+
+/** 解绑：DELETE /identity/token。 */
+async function unbindToken() {
+  try {
+    await del('/identity/token');
+    toast('已解绑；这台设备的用量将不再计入任何客服');
+    await reloadSync();
+  } catch (cause) {
+    toast(`解绑失败：${cause.message}`, 'error');
+  }
+}
+
+/** 立即同步：POST /sync/now。失败时把原因原样说出来，别只弹一句「失败」。 */
+async function syncNow() {
+  try {
+    const result = await post('/sync/now', {});
+    const sent = result?.flushed ?? result?.sent;
+    toast(Number.isFinite(Number(sent)) ? `已同步 ${num(sent)} 条` : '已触发同步');
+  } catch (cause) {
+    toast(`同步失败：${cause.message}`, 'error');
+  }
+  await reloadSync();
+}
+
+/** 重拉同步状态。失败不打断整页：卡片降级到 /health.sync 的那份数据。 */
+async function reloadSync() {
+  try {
+    state.sync = await get('/sync/status');
+    state.syncError = null;
+  } catch (cause) {
+    state.sync = null;
+    state.syncError = cause;
+  }
+  renderBody();
+}
+
+/**
+ * 「身份与同步」卡片。
+ *
+ * 旧后端（/health 里没有 sync 字段）下**不画这张卡**：上面外壳已经会贴「请重启 DSH」的提示，
+ * 这里再画一张全是「—」的卡只会让人以为是自己没配好。
+ * @param {object} health - /health 的 data。
+ * @returns {HTMLElement|null} 卡片或 null。
+ */
+function identityCard(health) {
+  const sync = syncStateOf();
+  if (!sync) return null;
+  const body = [syncKv(sync), syncErrorNode(sync), ...syncForm(sync)];
+  if (state.syncError && state.syncError.status !== 404) {
+    body.unshift(
+      node('div', { class: 'muted', text: `同步状态读取失败：${state.syncError.message}（下面显示的是体检里的旧数据）` }),
+    );
+  }
+  return card('身份与同步', syncBadge(sync), body);
 }
 
 /** 顶部告警条。 */
@@ -300,11 +528,23 @@ async function redetect() {
   }
 }
 
-/** 拉取设置与体检数据。 */
+/**
+ * 拉取设置、体检数据与同步状态。
+ *
+ * 同步状态单独一拉、单独失败：/sync/status 是这一版新加的接口，旧后端没有它，
+ * 但它不该把整页设置拖垮 —— 拿不到就用 /health.sync 那份，再没有就不画那张卡。
+ */
 async function refresh() {
-  const [health, settings] = await Promise.all([get('/health'), get('/settings')]);
-  state.health = health;
-  state.settings = settings;
+  const [health, settings, sync] = await Promise.allSettled([
+    get('/health'),
+    get('/settings'),
+    get('/sync/status'),
+  ]);
+  if (health.status === 'rejected') throw health.reason;
+  state.health = health.value;
+  state.settings = settings.status === 'fulfilled' ? settings.value : state.settings;
+  state.sync = sync.status === 'fulfilled' ? sync.value : null;
+  state.syncError = sync.status === 'rejected' ? sync.reason : null;
   renderBody();
 }
 
@@ -322,12 +562,14 @@ function renderBody() {
     );
   }
 
+  const identity = identityCard(health);
   container.appendChild(
     node('div', { class: 'grid' }, [
       cliCard(health.clis.ziniao),
       cliCard(health.clis.lark),
       servicesCard(health),
       dataCard(health),
+      identity,
     ]),
   );
 

@@ -14,6 +14,9 @@ const ROUTES = [
   { hash: '#/work/patrol', group: 'work', label: '巡逻', load: () => import('./page-patrol.js') },
   { hash: '#/work/queue', group: 'work', label: '队列', load: () => import('./page-queue.js') },
   { hash: '#/work/stats', group: 'work', label: '统计', load: () => import('./page-stats.js') },
+  // 「客服用量」和「统计」是两件事：统计看的是工单与插件运行，客服用量看的是**每个人**干了多少。
+  // 数据来自插件侧代理的平台接口，拿不到时页面自己会说清楚（见 page-agents.js）。
+  { hash: '#/work/agents', group: 'work', label: '客服用量', load: () => import('./page-agents.js') },
   { hash: '#/settings', group: 'settings', label: '设置', load: () => import('./page-settings.js') },
 ];
 
@@ -93,7 +96,9 @@ const HOST_CONTRACT = {
   // patrol.autoPerChannel：定时巡检改成「每个平台一份」之后，/patrol 里的 autoPatrol
   // 从 { enabled, times } 变成 { channels: {...} }。字段名都在，光看响应看不出新旧，
   // 结果就是每个平台块底下的定时巡检整块消失 —— 所以必须靠能力位认出来。
-  capabilities: ['drafts.delete', 'patrol.autoPerChannel', 'patrol.channelSwitch'],
+  // sync.identity：设置页的「身份与同步」卡与客服用量页都要靠 /sync/status、/health.sync 才画得出来。
+  // 旧后端缺这两个字段时，那张卡会整块消失 —— 不提示的话，人只会以为「这个功能没了」。
+  capabilities: ['drafts.delete', 'patrol.autoPerChannel', 'patrol.channelSwitch', 'sync.identity'],
 };
 
 /** 错配时把「缺了什么」记下来，贴在提示里，避免使用者只看到一句 404。 */
@@ -136,6 +141,8 @@ async function checkHostVersion() {
           missing.push(`/api/health 的 clis.${key}.enabled`);
         }
       }
+      // /health.sync 必须是对象：旧后端没有这个字段，设置页的「身份与同步」卡就画不出来。
+      if (!health?.sync || typeof health.sync !== 'object') missing.push('/api/health 的 sync');
     } catch {
       // 体检接口偶发失败不该弹出「请重启 DSH」：那是另一个问题，设置页自己会报错。
     }

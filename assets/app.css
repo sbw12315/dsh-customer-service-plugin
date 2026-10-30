@@ -10,6 +10,7 @@
  *   4. 容器与层级    5. 按钮          6. 徽章与标签
  *   7. 表单与输入    8. 表格          9. 指标卡 / 分布条 / 图表
  *  10. 空状态与提示 11. 抽屉与时间线 12. 巡逻页专用 13. 响应式与动效偏好
+ *  14. 客服用量页与身份同步（追加在最后，只新增选择器，不改上面任何一条规则）
  */
 
 /* ── 1. 设计令牌 ──────────────────────────────────────────────────────── */
@@ -2146,6 +2147,103 @@ code {
 
 .auto-store-grid .field {
   margin: 2px 0;
+}
+
+/* ── 14. 客服用量页与身份同步 ─────────────────────────────────────────── */
+
+/* 令牌输入框：与其它单行输入同一套外观（浏览器默认的密码框会跟主题脱节，暗色下特别刺眼）。 */
+input[type="password"] {
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid var(--cs-control-border);
+  border-radius: var(--cs-r-sm);
+  background: var(--cs-bg-inset);
+  color: var(--cs-text);
+  font-family: var(--cs-mono);
+  font-size: var(--cs-fs-sm);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+
+input[type="password"]:hover {
+  border-color: color-mix(in srgb, var(--cs-brand) 35%, var(--cs-border-strong));
+}
+
+input[type="password"]:focus {
+  outline: none;
+  border-color: var(--cs-brand);
+  background: var(--cs-bg-raised);
+  box-shadow: 0 0 0 3px var(--cs-brand-ring);
+}
+
+/* 设置页「身份与同步」：字段区与按钮区之间留一口气，错误条别贴着字段。 */
+.sync-error {
+  margin: 12px 0 4px;
+}
+
+.sync-actions {
+  padding-top: 12px;
+  border-top: 1px dashed var(--cs-border);
+}
+
+/* 客服用量页：顶部的窗口说明。 */
+.agents-meta {
+  margin-bottom: 12px;
+}
+
+.agents-note {
+  color: var(--cs-warn);
+}
+
+/* 一位客服一块：名字与 id 排在一行，id 不换行也不抢宽度。 */
+.agents-id {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--cs-fs-xs);
+}
+
+/* 指标排：比统计页的 KPI 更密，十一项才铺得开；140px 起是为了「输入 token」这类
+   「中文标签 + 七位数」不至于折行。 */
+.agents-kpis {
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+}
+
+.agents-kpis .kpi-value {
+  font-size: 19px;
+}
+
+.agents-last {
+  margin-top: 10px;
+  font-size: var(--cs-fs-xs);
+}
+
+/* 未绑定设备：每台一块，左边一条黄竖线 —— 和上面「某位客服」的面板一眼分得开。 */
+.agents-unbound {
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--cs-warn) 30%, var(--cs-border));
+  border-left: 3px solid var(--cs-warn);
+  border-radius: var(--cs-r-md);
+  background: color-mix(in srgb, var(--cs-warn) 5%, transparent);
+}
+
+.agents-unbound + .agents-unbound {
+  margin-top: 10px;
+}
+
+.agents-unbound-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.agents-name {
+  font-weight: 650;
+  overflow-wrap: anywhere;
 }
 
 /* ── 13. 响应式与动效偏好 ─────────────────────────────────────────────── */

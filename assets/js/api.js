@@ -30,22 +30,44 @@ async function unwrap(res) {
 
 /**
  * 发起一次接口调用。
+ *
+ * 超时是刻意加的：平台那边不通时，浏览器的 fetch 会一直挂着，而外壳每 60 秒还会自动
+ * 再发一次 —— 没有超时就会看到一页永远「加载中」。超时按网络故障抛出，由页面各自处理。
  * @param {string} method - HTTP 方法。
  * @param {string} path - 形如 `/queue`。
- * @param {object} [options] - `{body, query}`。
+ * @param {object} [options] - `{body, query, timeoutMs}`。
  * @returns {Promise<any>} `data`。
  */
 export async function call(method, path, options = {}) {
   const search = options.query ? `?${options.query.toString()}` : '';
   const headers = { 'x-cs-token': TOKEN };
   if (options.body !== undefined) headers['content-type'] = 'application/json';
-  const res = await fetch(`api${path}${search}`, {
-    method,
-    headers,
-    body: options.body === undefined ? undefined : JSON.stringify(options.body),
-  });
-  return unwrap(res);
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const res = await fetch(`api${path}${search}`, {
+      method,
+      headers,
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      signal: controller?.signal,
+    });
+    return await unwrap(res);
+  } catch (cause) {
+    if (cause?.name === 'AbortError') {
+      const error = new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒没有响应）：${method} ${path}`);
+      error.status = 0;
+      error.timeout = true;
+      throw error;
+    }
+    throw cause;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
+
+/** 默认超时：够插件侧等一次平台往返，又不至于让页面一直转圈。 */
+const DEFAULT_TIMEOUT_MS = 15_000;
 
 /** GET。 */
 export const get = (path, query) => call('GET', path, { query });

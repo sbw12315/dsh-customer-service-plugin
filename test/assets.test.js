@@ -73,7 +73,7 @@ test('模块之间只用相对路径互相引用，保证挂任意前缀都能�
 
 test('页面模块都导出 render，外壳按这个契约调用', async () => {
   const dir = path.join(ASSETS, 'js');
-  for (const name of ['page-patrol.js', 'page-stats.js', 'page-queue.js', 'page-settings.js']) {
+  for (const name of ['page-patrol.js', 'page-stats.js', 'page-queue.js', 'page-settings.js', 'page-agents.js']) {
     const text = fs.readFileSync(path.join(dir, name), 'utf8');
     assert.match(text, /export async function render\(/, `${name} 必须导出 render`);
   }
@@ -159,6 +159,67 @@ test('巡逻页每个平台块都画一枚启用/停用开关，且旧后端下�
   assert.match(text, /const canSwitch = typeof channel\.switchOn === 'boolean'/, '要按能力位决定画不画');
   // 每个渠道一行开关，不是全局一个 —— 关键词是「channel.id」，不是写死的某个平台。
   assert.equal(/channelEnabled:\s*\{\s*amazon:/.test(text), false, '不能写死某个平台');
+});
+
+test('客服用量页接进工作台：路由、懒加载、render 契约一条不缺', () => {
+  const main = fs.readFileSync(path.join(ASSETS, 'js', 'main.js'), 'utf8');
+  // 路由项必须与外壳的两级导航对得上：group 决定归属一级导航，label 是二级页签名。
+  assert.match(
+    main,
+    /\{ hash: '#\/work\/agents', group: 'work', label: '客服用量', load: \(\) => import\('\.\/page-agents\.js'\) \}/,
+    '路由表里必须有 #/work/agents，并且按需加载 page-agents.js',
+  );
+  // 「客服用量」与「统计」是两件事，别合并成一个页签。
+  assert.match(main, /label: '统计'/, '原有的统计页签不能被替代');
+  // 旧后端没有 /sync/status 与 /health.sync：不给能力位的话，设置页那张卡会静默消失。
+  assert.match(main, /capabilities:\s*\[[^\]]*'sync\.identity'[^\]]*\]/, '契约里要有身份同步的能力位');
+  assert.match(main, /missing\.push\('\/api\/health 的 sync'\)/, 'health 里缺 sync 时要能提示重启');
+
+  const page = fs.readFileSync(path.join(ASSETS, 'js', 'page-agents.js'), 'utf8');
+  assert.match(page, /export async function render\(/, 'page-agents.js 必须导出 render');
+  assert.match(page, /from '\.\/dom\.js'/, '要用外壳的 DOM 小工具，而不是自己造节点');
+  // 口径：未绑定设备单列，并且必须明说它不算进任何人。
+  assert.match(page, /不计入任何客服/, '未绑定设备要标注「不计入任何客服」');
+  assert.match(page, /unbound/, '要单独处理 unbound 那一组');
+  // 时间窗口 7 / 14 / 30 三档。
+  for (const days of ["'7'", "'14'", "'30'"]) {
+    assert.ok(page.includes(`value: ${days}`), `缺 ${days} 天这一档窗口`);
+  }
+  assert.match(page, /get\('\/agents'/, '数据来自插件侧的 GET /agents');
+  assert.match(page, /导出 CSV/, '要有 CSV 导出按钮');
+  // 不写 innerHTML：这一页渲染的全是平台回传的客服名与设备名。
+  assert.equal(/innerHTML/.test(page), false, 'page-agents.js 不能写 innerHTML');
+});
+
+test('设置页有「身份与同步」：令牌只进不回显，三个动作各走各的接口', () => {
+  const text = fs.readFileSync(path.join(ASSETS, 'js', 'page-settings.js'), 'utf8');
+  assert.match(text, /function identityCard\(/, '要有「身份与同步」那张卡');
+  assert.match(text, /card\('身份与同步'/, '卡片标题固定');
+  // 绑定 / 解绑 / 立即同步：路径写死在这里，服务端改了接口这里必须跟着改。
+  assert.match(text, /post\('\/identity\/token'/, '绑令牌走 POST /identity/token');
+  assert.match(text, /del\('\/identity\/token'\)/, '解绑走 DELETE /identity/token');
+  assert.match(text, /post\('\/sync\/now'/, '立即同步走 POST /sync/now');
+  assert.match(text, /get\('\/sync\/status'\)/, '同步状态来自 GET /sync/status');
+  assert.match(text, /'验证并绑定'/, '按钮文案');
+  assert.match(text, /'解绑'/, '按钮文案');
+  // 令牌输入框必须是密码框，且**不预填**：明文令牌一旦被写回 DOM，就等于把「只读指纹」
+  // 这条约束绕过去了（截图、录屏、浏览器自动填充都可能把它带出去）。
+  assert.match(text, /type: 'password'/, '令牌要输进密码框');
+  assert.equal(/id: 'sync-token',[^}]*value: [^']/.test(text), false, '令牌输入框不能预填任何值');
+  // 旧后端下不画这张卡：画一张全是「—」的卡只会让人以为是自己没配好。
+  assert.match(text, /if \(!sync\) return null;/, '没有 sync 数据就不画卡');
+});
+
+test('客服用量页的样式追加在 app.css 末尾，只新增选择器', () => {
+  const css = fs.readFileSync(path.join(ASSETS, 'app.css'), 'utf8');
+  assert.match(css, /\.agents-kpis\s*\{/, '要有指标排的样式');
+  assert.match(css, /\.agents-unbound\s*\{/, '要有未绑定设备的样式');
+  assert.match(css, /\.sync-actions\s*\{/, '要有身份同步按钮区的样式');
+  assert.match(css, /input\[type="password"\]/, '令牌输入框要跟主题一致');
+  // 复用的前提是既有令牌还在：新页不新起一套配色。
+  for (const token of ['--cs-warn', '--cs-border', '--cs-kpi-accent']) {
+    assert.ok(css.includes(token), `${token} 这套令牌应该还在被复用`);
+  }
 });
 
 test('控制台页面里不出现任何绝对地址（必须走相对路径 + <base>）', async () => {
