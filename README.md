@@ -975,8 +975,15 @@ settings.json :  $DSH_CS_DIR                       （若设置）
 
 ### 平台地址默认就是填好的
 
-出厂设置里 `settings.sync.baseUrl` 已经是团队平台地址（`lib/settings.js` 的
-`DEFAULT_SYNC_BASE_URL`），设置页打开就有值 —— **每个工位只需要粘令牌这一件事**。
+出厂设置里 `settings.sync.baseUrl` 已经是团队平台地址
+（`lib/settings.js` 的 `DEFAULT_SYNC_BASE_URL`，当前为 `https://qr-admin.yanosaku.com`；
+客户扫码站是 `qr.yanosaku.com`、数据看板是 `qr-data.yanosaku.com`，同步只往管理端发），
+设置页打开就有值 —— **每个工位只需要粘令牌这一件事**。
+
+域名换过的话老机器会自动跟到新域名：`settings.json` 里若存的是历史默认
+（`LEGACY_SYNC_BASE_URLS`，例如旧的 `https://yanosaku-admin.pages.dev`），
+归一化时视为「没配过」并落到当前默认；**用户自己填过的其它地址不会被改写**。
+
 换账号或自建站时用环境变量覆盖，不用改代码：
 
 ```sh

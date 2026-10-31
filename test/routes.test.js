@@ -1518,7 +1518,10 @@ test('POST /identity/token：不填地址也能绑定 —— 用出厂默认平�
     const res = await call('POST', '/identity/token', { token: 'k'.repeat(40) });
     assert.equal(res.status, 200, '默认地址应当让「只粘令牌」这一条路走得通');
     assert.equal(seen.length, 1);
-    assert.match(seen[0], /^https:\/\/yanosaku-admin\.pages\.dev\/api\/cs-usage\/agents\?/);
+    assert.ok(
+      seen[0].startsWith(DEFAULT_SYNC_BASE_URL + '/api/cs-usage/agents?'),
+      '默认地址应当来自 DEFAULT_SYNC_BASE_URL：' + seen[0],
+    );
     const settings = (await call('GET', '/settings')).payload.data.settings;
     assert.equal(settings.sync.baseUrl, DEFAULT_SYNC_BASE_URL, '默认地址要落进设置');
     assert.equal(settings.sync.enabled, true);

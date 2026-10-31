@@ -443,3 +443,18 @@ test('同步平台地址出厂就是填好的：一机一人部署不该每台�
   assert.equal(normalizeSettings({}).sync.enabled, false);
 });
 
+
+test('换了域名：旧默认地址自动迁到新默认，用户自填地址保持不动', () => {
+  assert.equal(DEFAULT_SYNC_BASE_URL, 'https://qr-admin.yanosaku.com');
+  // 老机器 settings.json 里存的是旧默认 → 归一化时跟到新默认。
+  assert.equal(
+    normalizeSettings({ sync: { baseUrl: 'https://yanosaku-admin.pages.dev' } }).sync.baseUrl,
+    DEFAULT_SYNC_BASE_URL,
+  );
+  // 用户自己填的地址不被改写。
+  assert.equal(
+    normalizeSettings({ sync: { baseUrl: 'https://ops.example.com' } }).sync.baseUrl,
+    'https://ops.example.com',
+  );
+});
+
