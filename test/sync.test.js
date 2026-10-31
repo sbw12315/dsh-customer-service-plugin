@@ -771,60 +771,44 @@ function usageSnapshot(tokens) {
   };
 }
 
-test('usage_delta：变化 < 5% 且 < 1000 token 时跳过；两道都低于才跳过', async () => {
+test('usage_delta：未达 1000 token 先攒着（不丢），攒够连同上一段一起发', async () => {
   const f = makeSync();
   f.setUsage(usageSnapshot(500));
-  // 第一次：500 token < 1000，跳过（新机器第一次也不会为了半屏乱码发一次请求）。
+  // 第一次：500 token < 1000 → 跳过，但**不推进基线**，这 500 留给下一轮。
   const first = await f.sync.tick();
   assert.equal(first.sent, 1, '只有心跳，没有 usage_delta');
   assert.deepEqual(f.server.calls[0].body.events.map((event) => event.type), ['heartbeat']);
 
-  // 涨到 3000：增量 2500 ≥ 1000，且相对 2500/3000 > 5% → 上报。
+  // 涨到 3000：从 0 起算的增量就是 3000 → 上报，且必须包含上一轮被跳过的那 500。
   f.setUsage(usageSnapshot(3000));
   await f.sync.tick();
   const delta = f.server.calls[1].body.events.find((event) => event.type === 'usage_delta');
   assert.ok(delta, '值得上报的时候必须带上 usage_delta');
   assert.equal(delta.privacy_class, 'usage');
-  assert.equal(delta.payload.totals.sessions.s_1['2026-10-30'].input_tokens, 2500, '同步的是**增量**，不是累计值');
+  assert.equal(delta.payload.totals.sessions.s_1['2026-10-30'].input_tokens, 3000, '未上报的增量会累积，不会丢');
   assert.equal(delta.payload.sessionCount, 1);
 
-  // 已经 3000 了，只涨 900（< 1000）→ 跳过。
+  // 已经报过 3000，只涨 900（< 1000）→ 跳过，基线停在 3000。
   f.setUsage(usageSnapshot(3900));
   await f.sync.tick();
-  assert.equal(f.server.calls[2].body.events.some((event) => event.type === 'usage_delta'), false, '< 1000 token 跳过');
+  assert.equal(f.server.calls[2].body.events.some((event) => event.type === 'usage_delta'), false, '< 1000 token 先攒着');
 
-  // 累计就在 3900 上下抖一点（+900 → <1000 token）→ 跳过。
-  // 注意基线会跟着 current 走：没上报的那 900 也并入了高水位，
-  // 所以下一轮要「相对阈值」挡的是从 3900 起算的抖动，不是从 3000 起算。
+  // 再涨到 4100：从 3000 起算 1100 ≥ 1000 → 上报，**包含**上一轮那 900。
   f.setUsage(usageSnapshot(4100));
   await f.sync.tick();
-  assert.equal(f.server.calls[3].body.events.some((event) => event.type === 'usage_delta'), false, '小增量跳过');
+  const merged = f.server.calls[3].body.events.find((event) => event.type === 'usage_delta');
+  assert.ok(merged, '攒够之后要把上一段一并发出去');
+  assert.equal(merged.payload.totals.sessions.s_1['2026-10-30'].input_tokens, 1100, '900 + 200 一起发，不是只发 200');
 
-  // 累计已经很大（39_000，这次 +34_900 被正常上报）之后，只涨 1500：
-  // ≥1000 但 1500/40_500 ≈ 3.7% < 5% → 跳过（相对阈值挡住「大累计值上的抖动」）。
-  f.setUsage(usageSnapshot(39_000));
-  await f.sync.tick();
-  assert.ok(
-    f.server.calls[4].body.events.some((event) => event.type === 'usage_delta'),
-    '从 4100 涨到 39_000 是一次大增量，应该上报',
-  );
-  f.setUsage(usageSnapshot(40_500));
-  await f.sync.tick();
-  assert.equal(
-    f.server.calls[5].body.events.some((event) => event.type === 'usage_delta'),
-    false,
-    '相对变化不到 5% 跳过',
-  );
-
-  // 暴涨：≥1000 且 ≥5% → 上报（增量 = 当前 − 已上报的高水位 40_500）。
+  // 大跳：从 4100 到 60_000 → 55_900 一次发走。
   f.setUsage(usageSnapshot(60_000));
   await f.sync.tick();
-  const big = f.server.calls[6].body.events.find((event) => event.type === 'usage_delta');
+  const big = f.server.calls[4].body.events.find((event) => event.type === 'usage_delta');
   assert.ok(big);
-  assert.equal(big.payload.totals.sessions.s_1['2026-10-30'].input_tokens, 60_000 - 40_500);
+  assert.equal(big.payload.totals.sessions.s_1['2026-10-30'].input_tokens, 60_000 - 4_100);
 
   // usage_delta 与心跳在同一批里，用量排在心跳前面。
-  const types = f.server.calls[6].body.events.map((event) => event.type);
+  const types = f.server.calls[4].body.events.map((event) => event.type);
   assert.deepEqual(types, ['usage_delta', 'heartbeat']);
 });
 

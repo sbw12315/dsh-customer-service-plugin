@@ -106,17 +106,18 @@ test('worthReporting：低于 1000 token 一律当噪声', () => {
   assert.equal(worthReporting(diffUsage(null, null)), false);
 });
 
-test('worthReporting：变化必须同时满足「≥5%」与「≥1000 token」', () => {
-  // 大底子上抖 0.5%：绝对量过了，相对量没过 → 不上报。
-  const big = diffUsage(null, { s1: { d1: bucket(1_000_000) } });
-  const small = diffUsage({ ...big.nextBaseline }, { s1: { d1: bucket(1_005_000) } });
+test('worthReporting：只看绝对量 —— 大累计底子上的正常增量照样要上报', () => {
+  // 这是修掉的那个线上故障：分母曾是 lifetime 累计（8.5 亿 token → 门槛 4270 万），
+  // 导致用了几小时之后每分钟的增量永远达不到门槛，看板一直是 0。
+  const big = diffUsage(null, { s1: { d1: bucket(853_000_000) } });
+  const small = diffUsage({ ...big.nextBaseline }, { s1: { d1: bucket(853_005_000) } });
   assert.equal(small.deltaTokens, 5000);
-  assert.equal(worthReporting(small), false, '相对比例不够就不值得单独发一次');
-  // 同一份增量，把比例门槛去掉就值得了 —— 说明挡住它的是「相对」那一道，不是别的。
-  assert.equal(worthReporting(small, { ratio: 0, minTokens: 1000 }), true);
-  // 反过来：涨幅很大但绝对量不到 1000（小底子），照样不上报。
-  const tiny = diffUsage(null, { s1: { d1: bucket(500) } });
-  assert.equal(worthReporting(tiny, { ratio: 0, minTokens: 1000 }), false, '绝对量不够一律当噪声');
-  assert.equal(USAGE_THRESHOLD.ratio, 0.05);
+  assert.equal(worthReporting(small), true, '只要 ≥1000 token 就该发，不再看 lifetime 占比');
+  assert.equal(USAGE_THRESHOLD.ratio, 0, '相对门槛默认关闭');
   assert.equal(USAGE_THRESHOLD.minTokens, 1000);
+  // 显式传 ratio 时仍可按累计占比判断（保留给特例/测试）。
+  assert.equal(worthReporting(small, { ratio: 0.05, minTokens: 1000 }), false);
+  // 绝对量不到 1000：先攒着（由 sync 层保证不推进基线），这里返回 false。
+  const tiny = diffUsage(null, { s1: { d1: bucket(500) } });
+  assert.equal(worthReporting(tiny), false, '绝对量不够先攒着');
 });
