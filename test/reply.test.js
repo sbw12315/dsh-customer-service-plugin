@@ -283,3 +283,62 @@ test('buildDraft：任何意图都不向买家索要订单号', () => {
     );
   }
 });
+
+/* ── 话术口径（2026-11-03）：缺件直接要地址 + 承诺补发；退货先给补发方案 ───────── */
+
+test('classifyIntent：缺件的中英文写法都落到补件（replacement），整包没到仍是物流', () => {
+  const cases = [
+    '缺少23号电路板',
+    '26号板不包含在内',
+    '玻璃桌面所需的L形支架不包含在内',
+    '少了几个零件',
+    'The vanity arrived without the legs',
+    'there are parts missing from the box',
+  ];
+  for (const text of cases) assert.equal(classifyIntent(text).intent, 'replacement', text);
+  // 整包没到属于物流，不能被缺件谓词抢走。
+  assert.equal(classifyIntent('My package did not arrive, where is my order?').intent, 'shipping');
+});
+
+test('buildDraft：缺件判成补件，直接要收货地址并承诺免费补发，不再要照片', () => {
+  const draft = buildDraft({
+    buyer: 'Test Buyer',
+    subject: 'Missing parts',
+    inbound: '第23号和26号电路板缺失，请立即寄送。玻璃桌面所需的L形支架不包含在内。',
+    storeName: 'Amazon-Test-管理员',
+  });
+  assert.equal(draft.intent, 'replacement');
+  assert.match(draft.body, /shipping address/i, '缺件要直接向买家要收货地址');
+  assert.match(draft.body, /free of charge/i, '要承诺免费补发');
+  assert.match(draft.body, /part only, not the whole set/i, '补的是配件，不是整包');
+  assert.equal(/photo/i.test(draft.body), false, '缺件不再先要照片');
+});
+
+test('buildDraft：缺件且买家已给地址时，列出地址让买家确认，不再重复索要', () => {
+  const draft = buildDraft({
+    buyer: 'Test Buyer',
+    subject: '',
+    inbound: 'The vanity arrived without the legs. Our address is 1 Test Street Springfield IL 62701',
+    storeName: 'Amazon-Test-管理员',
+  });
+  assert.equal(draft.intent, 'replacement');
+  assert.match(draft.body, /1 Test Street/, '买家已经给出的地址要出现在草稿里');
+  assert.match(draft.body, /confirm this is correct/i, '要让买家确认地址');
+  assert.equal(/full shipping address/i.test(draft.body), false, '已给地址就不再要一遍');
+});
+
+test('buildDraft：退货诉求先给补发方案，不直接发起退货（不写自动退款时效）', () => {
+  const draft = buildDraft({
+    buyer: 'Test Buyer',
+    subject: 'Return request',
+    inbound: 'I want to return this item',
+    orderId: '123-4567890-1234567',
+    storeName: 'Amazon-Test-管理员',
+  });
+  assert.equal(draft.intent, 'return');
+  assert.match(draft.body, /free of charge/i, '先给补发方案');
+  assert.match(draft.body, /replacement/i);
+  assert.equal(/refund is issued automatically/i.test(draft.body), false, '不再给自动退款口径');
+  assert.ok(draft.notes.some((note) => note.includes('补发')), '给人工留一条口径提示');
+  assert.equal(draft.needsHuman, true);
+});

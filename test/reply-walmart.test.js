@@ -305,3 +305,26 @@ test('buildWalmartDraft：任何意图都不向买家索要订单号', () => {
     );
   }
 });
+
+/* ── 话术口径（2026-11-03）：缺件直接要地址；退货先给补发方案 ─────────────── */
+
+test('buildWalmartDraft：缺件直接要收货地址并承诺免费补发，不再要照片', () => {
+  const draft = buildWalmartDraft({ buyer: 'Test Buyer', inbound: '缺少23号电路板，请立即补发。', storeName: 'Walmart-Test-管理员' });
+  assert.equal(draft.intent, 'replacement');
+  assert.match(draft.body, /shipping address/i);
+  assert.match(draft.body, /free of charge/i);
+  assert.match(draft.body, /part only, not the whole set/i);
+  assert.equal(/photo/i.test(draft.body), false);
+});
+
+test('buildWalmartDraft：退货先给补发方案，仍只承接不断言', () => {
+  const draft = buildWalmartDraft({ buyer: 'Test Buyer', inbound: 'I want to return this item', storeName: 'Walmart-Test-管理员' });
+  assert.equal(draft.intent, 'return');
+  assert.match(draft.body, /free of charge/i, '先给补发方案');
+  assert.match(draft.body, /Walmart account/, '退货路径仍然指向沃尔玛账户');
+  assert.equal(
+    /here is your (return )?label|we have (sent|attached|issued) (you )?a (return )?label/i.test(draft.body),
+    false,
+    '不承诺面单已经给了',
+  );
+});

@@ -150,3 +150,23 @@ test('buildSheinDraft：一般咨询不再向买家索要订单号', () => {
     '不再向买家索要订单号',
   );
 });
+
+/* ── 话术口径（2026-11-03）：缺件直接要地址；退货先给补发方案 ─────────────── */
+
+test('buildSheinDraft：缺件直接要收货地址并承诺免费补发，不再要照片', () => {
+  const draft = buildSheinDraft({ buyer: 'Test Buyer', storeName: STORE, inbound: '缺少23号电路板，请立即补发。' });
+  assert.equal(draft.intent, 'replacement');
+  assert.match(draft.body, /shipping address/i);
+  assert.match(draft.body, /free of charge/i);
+  assert.match(draft.body, /part only, not the whole set/i);
+  assert.equal(/photo/i.test(draft.body), false);
+  assertNoPlatformClaims(draft.body);
+});
+
+test('buildSheinDraft：退货先给补发方案，不直接发起退货', () => {
+  const draft = buildSheinDraft({ buyer: 'Test Buyer', storeName: STORE, inbound: 'I want to return this item' });
+  assert.equal(draft.intent, 'return');
+  assert.match(draft.body, /free of charge/i, '先给补发方案');
+  assertNoPlatformClaims(draft.body);
+  assert.ok(draft.notes.some((note) => note.includes('退货')), '退货仍要挂人工核实');
+});

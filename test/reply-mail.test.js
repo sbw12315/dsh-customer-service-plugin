@@ -67,3 +67,19 @@ test('buildMailDraft：适配器告警与飞书风险标记原样进 notes', () 
   assert.ok(draft.notes.some((note) => note.includes('有风险')));
   assert.equal(draft.needsHuman, true);
 });
+
+/* ── 话术口径（2026-11-03）：缺件直接要地址，仍然只承接、不断言 ───────────── */
+
+test('buildMailDraft：缺件直接要收货地址，不索要照片、也不做补发承诺', () => {
+  const draft = buildMailDraft({
+    fromName: 'Test Sender',
+    fromAddress: 'buyer@example.com',
+    subject: 'Missing parts',
+    body: '缺少23号电路板，请立即补发。',
+    mailboxName: 'service@example.com',
+  });
+  assert.equal(draft.intent, 'replacement');
+  assert.match(draft.body, /shipping address/i);
+  assert.equal(/photo/i.test(draft.body), false, '缺件不再要照片');
+  assert.equal(/free of charge/i.test(draft.body), false, '公共邮箱只承接、不断言');
+});
