@@ -123,6 +123,13 @@ test('外壳按「能力」探测宿主半是否跟得上，而不是比对版�
     /capabilities:\s*\[[^\]]*'patrol\.channelSwitch'[^\]]*\]/,
     '契约里要有渠道级开关的能力位',
   );
+  // 固定操作范围（v0.20）：旧后端的 /patrol 没有 channels[*].storeScope、POST /settings 也不认
+  // patrol.storeScope。缺能力位时「操作范围」区块会整块不画，不提示的话人只会以为功能没做。
+  assert.match(
+    text,
+    /capabilities:\s*\[[^\]]*'patrol\.storeScope'[^\]]*\]/,
+    '契约里要有固定操作范围的能力位',
+  );
   // 退化回「只要 /meta 不 404 就算同步」是错的：旧宿主半的 /meta 是存在的。
   assert.equal(
     /await get\('\/meta'\);\s*\n\s*hostMismatch = false;/.test(text),
@@ -166,6 +173,32 @@ test('巡逻页每个平台块都画一枚启用/停用开关，且旧后端下�
   assert.match(text, /const canSwitch = typeof channel\.switchOn === 'boolean'/, '要按能力位决定画不画');
   // 每个渠道一行开关，不是全局一个 —— 关键词是「channel.id」，不是写死的某个平台。
   assert.equal(/channelEnabled:\s*\{\s*amazon:/.test(text), false, '不能写死某个平台');
+});
+
+test('巡逻页的「操作范围」：按能力位画、默认勾选受 channel.storeScope 限制、保存只提交本渠道', () => {
+  const text = fs.readFileSync(path.join(ASSETS, 'js', 'page-patrol.js'), 'utf8');
+  // 旧后端（没有能力位）整块不画：画了也读不到 storeScope，点了只会静默无效。
+  assert.match(text, /function scopeSection\(channel, items\)/, '要有「操作范围」区块');
+  assert.match(text, /hasCapability\('patrol\.storeScope'\)/, '要按 /meta 能力位决定画不画');
+  // 两种摘要口径都要在：只有「全部」或只有「固定」都会让人分不清当前是哪种状态。
+  assert.equal(text.includes('操作范围：全部 '), true, '摘要要能说「操作范围：全部 N 家」');
+  assert.equal(text.includes('固定只操作 '), true, '摘要要能说「固定只操作 K 家（共 N 家）」');
+  assert.equal(text.includes('一个都不勾 = 全部'), true, '要写明「一个都不勾 = 全部」的口径');
+  // 默认勾选与勾选格都按 channel.storeScope 过滤（字段缺失按 []，= 不限定，见契约 1.2）。
+  assert.match(text, /scopeKeys\(channel\.storeScope\)/, '默认勾选要引用 channel.storeScope');
+  // 范围外的店不画成勾选框：必须明说「不会巡逻」，并标出还有几家。
+  assert.equal(text.includes('不会巡逻'), true, '范围外的店要明说「不会巡逻」');
+  assert.equal(text.includes('不在操作范围内'), true, '要标出范围外还有几家');
+  // 只提交当前渠道这一个键：整份提交会把别的渠道此刻正在改的范围一起冲掉（契约 1.4）。
+  assert.match(
+    text,
+    /patrol:\s*\{\s*storeScope:\s*\{\s*\[channel\.id\]: ids\s*\}\s*\}/,
+    '保存只提交本渠道的 storeScope',
+  );
+  assert.match(text, /post\('\/settings'/, '保存走 POST /settings');
+  assert.match(text, /clear \? \[\] :/, '「清除（改为全部）」要提交空数组');
+  // 外壳会定时重画：范围草稿必须存在 state 里，正在勾的内容才不会被冲掉。
+  assert.match(text, /scopeDrafts/, '范围草稿要存在 state 里');
 });
 
 test('客服用量页接进工作台：路由、懒加载、render 契约一条不缺', () => {

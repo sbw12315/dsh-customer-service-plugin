@@ -8,6 +8,7 @@ import {
   PatrolError,
   createLoginService,
   createPatrolService,
+  filterSourcesByTargets,
   normalizePatrolOptions,
 } from '../lib/patrol.js';
 import { DEFAULT_SETTINGS } from '../lib/settings.js';
@@ -1047,4 +1048,122 @@ test('回复学习：人工改过的草稿再次巡逻不被学习版覆盖，�
   assert.equal(after.body, '人手改过的最终正文');
   assert.equal(after.generatedBody, baseline, '基线冻结在第一次生成，复盘才有 diff 可做');
   assert.deepEqual(after.learned, { profileVersion: 2, ruleIds: ['r1'] });
+});
+
+/* ── 渠道固定操作范围（v0.20.0，task-1） ─────────────────────────────────────
+ * 现场需求：TikTok 只操作 `Tiktok-FUSOU-客服主号` 这一家店。范围是**硬限制** ——
+ * 手动巡逻与定时巡检走的是同一个 execute()，所以在这一层过滤一次，两边都管得住；
+ * 它的优先级在「显式勾选」之上（勾选只能进一步收窄，不能扩回范围外）。
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+test('filterSourcesByTargets：storeId / storeName 大小写不敏感，空范围原样返回', () => {
+  const sources = [
+    { storeId: '27636170844730', storeName: 'Tiktok-FUSOU-客服主号' },
+    { storeId: '99887766', storeName: 'Tiktok-Other-店' },
+  ];
+  // storeId 命中。
+  assert.deepEqual(filterSourcesByTargets(sources, ['27636170844730']), [sources[0]]);
+  // storeName 命中，且大小写不敏感（现场配的是店铺名，手写的与扫出来的大小写未必一致）。
+  assert.deepEqual(filterSourcesByTargets(sources, ['tiktok-fusou-客服主号']), [sources[0]]);
+  // 空范围 = 不限定：原样返回（同一个数组引用），零行为变化。
+  assert.equal(filterSourcesByTargets(sources, []), sources);
+  assert.equal(filterSourcesByTargets(sources, null), sources);
+  assert.equal(filterSourcesByTargets(sources, ['', '   ']), sources, '全是空条目的清单等于没限定');
+  // 范围里的目标不存在：返回空数组，不抛（配错店名/店铺被删是常见情况）。
+  assert.deepEqual(filterSourcesByTargets(sources, ['no-such-store']), []);
+  // 坏输入不抛。
+  assert.deepEqual(filterSourcesByTargets(null, ['x']), []);
+  // 手改 settings.json 的裸数字 id 也能匹配（settings 层会收敛成字符串，这里再兜一层）。
+  const numeric = [{ storeId: 27636170844730, storeName: 'x' }];
+  assert.deepEqual(filterSourcesByTargets(numeric, ['27636170844730']), numeric);
+});
+
+test('渠道操作范围：范围只含一家店时只跑那一家，sourcesTotal 记过滤后数量', async () => {
+  const adapter = fakeAdapter();
+  const { service, drafts } = makeService(adapter, { patrol: { storeScope: { amazon: ['s2'] } } });
+  service.start({});
+  await waitFor(() => service.snapshot().run.status !== 'running');
+  const run = service.snapshot().run;
+
+  assert.equal(run.status, 'done');
+  assert.equal(run.progress.sourcesTotal, 1, 'sourcesTotal 记的是过滤后的待巡逻目标数');
+  assert.deepEqual(run.sources.map((entry) => entry.storeId), ['s2']);
+  assert.equal(
+    adapter.calls.some((call) => call[0] === 'openStore' && call[1] === 's1'),
+    false,
+    '范围外的店铺绝不能被打开',
+  );
+  assert.deepEqual(drafts.list({}).items.map((item) => item.buyer), ['sharon']);
+
+  // 过滤掉目标时要有一条 info 日志，运营才知道「为什么只跑了一家」。
+  const scopeLog = run.log.find((entry) => entry.message === '[亚马逊] 渠道操作范围：只跑 1/2 个目标');
+  assert.ok(scopeLog, '缺少「[Label] 渠道操作范围：只跑 N/M 个目标」这条日志');
+  assert.equal(scopeLog.level, 'info');
+});
+
+test('渠道操作范围：按 storeName 也能限定（现场配的就是店铺名）', async () => {
+  const adapter = fakeAdapter();
+  const { service } = makeService(adapter, { patrol: { storeScope: { amazon: ['amazon-fusou-客服'] } } });
+  service.start({});
+  await waitFor(() => service.snapshot().run.status !== 'running');
+  assert.equal(service.snapshot().run.progress.sourcesTotal, 1);
+  assert.deepEqual(service.snapshot().run.sources.map((entry) => entry.storeId), ['s2']);
+});
+
+test('渠道操作范围与显式 sourceIds 取交集；空范围/别的渠道的范围都不影响本渠道', async () => {
+  // 范围 s1 + 勾选 s2 → 交集为空：什么都不跑（不是「勾选优先」把范围绕过去）。
+  const first = fakeAdapter();
+  const { service: service1 } = makeService(first, { patrol: { storeScope: { amazon: ['s1'] } } });
+  service1.start({ sourceIds: ['s2'] });
+  await waitFor(() => service1.snapshot().run.status !== 'running');
+  const run1 = service1.snapshot().run;
+  assert.equal(run1.status, 'done');
+  assert.equal(run1.progress.sourcesTotal, 0);
+  assert.deepEqual(run1.sources, []);
+  assert.equal(first.calls.some((call) => call[0] === 'openStore'), false, '交集为空时一家店都不该打开');
+
+  // 空范围 = 不限定：勾选的店铺照旧是唯一过滤条件（零行为变化）。
+  const second = fakeAdapter();
+  const { service: service2 } = makeService(second, { patrol: { storeScope: {} } });
+  service2.start({ sourceIds: ['s1'] });
+  await waitFor(() => service2.snapshot().run.status !== 'running');
+  const run2 = service2.snapshot().run;
+  assert.equal(run2.progress.sourcesTotal, 1);
+  assert.deepEqual(run2.sources.map((entry) => entry.storeId), ['s1']);
+  assert.equal(run2.log.some((entry) => /渠道操作范围/.test(entry.message)), false, '空范围不该留日志');
+
+  // 范围是按渠道 id 分开的：别的渠道配了范围，不能把亚马逊也砍掉。
+  const third = fakeAdapter();
+  const { service: service3 } = makeService(third, { patrol: { storeScope: { tiktok: ['tt-1'] } } });
+  service3.start({});
+  await waitFor(() => service3.snapshot().run.status !== 'running');
+  assert.equal(service3.snapshot().run.progress.sourcesTotal, 2, '别的渠道的范围与本渠道无关');
+});
+
+test('渠道操作范围：范围里的目标不存在时不报错，run 正常结束', async () => {
+  const adapter = fakeAdapter();
+  const { service } = makeService(adapter, { patrol: { storeScope: { amazon: ['no-such-store'] } } });
+  service.start({});
+  await waitFor(() => service.snapshot().run.status !== 'running');
+  const run = service.snapshot().run;
+  assert.equal(run.status, 'done', '配错店名不是故障：run 照常结束');
+  assert.equal(run.progress.sourcesTotal, 0);
+  assert.equal(run.progress.errors, 0);
+  assert.match(
+    run.log.find((entry) => /渠道操作范围/.test(entry.message)).message,
+    /只跑 0\/2 个目标/,
+  );
+});
+
+test('渠道操作范围读的是执行时的设置：服务建好之后再保存范围也立刻生效', async () => {
+  const adapter = fakeAdapter();
+  // 传进去的是**同一个 settings 对象**：宿主保存设置时是 mergeInPlace 就地改它，而不是整体替换。
+  const settings = { patrol: { storeScope: {} } };
+  const { service } = makeService(adapter, settings);
+  // 模拟「巡逻服务已经建好之后，用户才在设置页保存了范围」。
+  settings.patrol.storeScope = { amazon: ['s2'] };
+  service.start({});
+  await waitFor(() => service.snapshot().run.status !== 'running');
+  assert.equal(service.snapshot().run.progress.sourcesTotal, 1);
+  assert.deepEqual(service.snapshot().run.sources.map((entry) => entry.storeId), ['s2']);
 });

@@ -449,7 +449,8 @@ test('insert 规则永远先候选：5 条确认新增也不会自动 active，�
   assert.equal(insertRule.anchor, 'Customer Service Team');
 
   service.updateRule(insertRule.id, 'adopt');
-  const applied = service.apply(BASE, { intent: 'refund' });
+  // v0.19.1：新规则按「样本平台 + 意图」建作用域，生成时必须带上平台（compose 一定会带）。
+  const applied = service.apply(BASE, { intent: 'refund', platform: 'amazon' });
   assert.ok(applied);
   assert.deepEqual(applied.ruleIds, [insertRule.id]);
   assert.equal(applied.body.split('\n\n').pop(), INSERTED);

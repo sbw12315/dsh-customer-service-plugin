@@ -2,7 +2,7 @@
 
 一个可以装进任意 DeepSeek Harness 实例的**客服插件**：在 DSH 里提供一个**纯点击操作**的中文客服控制台，不需要会 AI 也能用。
 
-它做五件事：
+它做七件事：
 
 1. **一键巡逻（v0.3.0 新增）** —— 点一次按钮，依次打开账号下**该渠道的全部店铺**
    （Amazon 的「买家与卖家消息服务 · 需要回复」/ TikTok Shop 的客服会话 / 沃尔玛的 Customer
@@ -15,6 +15,13 @@
 5. **每周复盘与回复学习（v0.17.0 新增）** —— 每周回看过去 10 天的草稿：哪些被原样采用、哪些被改过、怎么改；
    把稳定的修改提炼成可审计的回复偏好规则，从下一批草稿开始套用；学习记忆每月压缩，体积与条数都有硬上限。
    仍然**只生成草稿、不发送**。
+6. **浏览器复盘与深重复核（v0.19.0 新增）** —— 在复盘页选「平台 + 时间段」，真的打开该平台全部店铺，
+   **只读**抓取已回复会话与「我们实际发出去的话」：回填真实采用率、蒸馏出口吻记忆；
+   生成新草稿时按完整会话做上下文推理（多轮/改口/已给信息/历史承诺），可再选 LLM 深写（默认关）。
+   仍然**只生成草稿、不发送**。
+7. **渠道固定操作范围（v0.20.0 新增）** —— 巡逻页每个平台块可以固定「这个渠道只操作哪几家店」
+   （现场用例：TikTok 只操作 `Tiktok-FUSOU-客服主号` 一家）。这是**服务端硬限制**：
+   手动巡逻、单渠道重新扫描、定时巡检都不会碰范围外的店；不配则仍是全部（现状不变）。
 
 **贯穿始终的一条硬规则：草稿先行。** 插件自己只生成草稿，任何渠道真正发出都必须由人在界面上点一次「发送」。
 
@@ -171,6 +178,44 @@ store list                       → 过滤出 platformName 含「亚马逊 / Am
   失败不会变成每分钟重试的热循环。
 - 工作台的大按钮下面有一行**总状态**（哪些平台开着、下次是哪个平台几点）；每个平台块底下那一行
   再说这个平台自己的细节：今天跑了几次、当前为什么不跑、上次自动跑的结果与新草稿数。
+
+### 只操作指定店铺：渠道固定范围（v0.20.0 · `patrol.storeScope`）
+
+**工作台 · 巡逻** 里每个平台块除了「定时巡检」，还有一块 **「操作范围」**：
+
+```
+▾ TikTok Shop（1/6）                                  [登录全部未登录的店] [仅刷新列表] [重新扫描]
+  ☑ Tiktok-FUSOU-客服主号   （范围外的店不再列在这里，也不会被巡逻）
+
+  ▸ 操作范围：固定只操作 1 家（共 6 家）
+    ┌──────────────────────────────────────────────────────────────┐
+    │ 一个都不勾 = 全部（与手动巡逻/定时巡检口径一致）。固定后，     │
+    │ 本渠道的巡逻只会跑这些店铺。                                  │
+    │ ☑ Tiktok-FUSOU-客服主号   ☐ Tiktok-FUSOU-客服KX   ☐ …          │
+    │ [保存] [清除（改为全部）]                                     │
+    └──────────────────────────────────────────────────────────────┘
+```
+
+- 为什么要有：一个紫鸟账号下的 TikTok 店可能同时挂着内容运营、达人运营、运营的店，
+  客服只该操作其中一家。**只靠界面勾选不够** —— 勾选是内存态，刷新页面就回到全选，
+  定时巡检更是另一套入口；所以范围要落在设置里，并且由**服务端**在巡逻时二次过滤。
+- 生效范围：**这个渠道的全部巡逻**。手动「一键巡逻」、渠道块里的「重新扫描」、
+  「定时巡检」到点触发，都会先按范围裁掉目标再跑（`lib/patrol.js` 的 execute 里硬过滤，
+  不是界面默认值）。范围外的店**不会打开浏览器**，也不会产生草稿。
+- 「操作范围」和「定时巡检 · 巡检店铺」是两层限制：前者管整个渠道，后者只管定时任务那一拍；
+  两者同时配时**取交集**（范围之外的店，定时任务也勾不上）。
+- 存储：`settings.patrol.storeScope = { "<渠道 id>": ["storeId 或 storeName", ...] }`；
+  空对象 / 空数组 = 全部。界面保存会立即写盘；但这个能力本身要等宿主半加载新代码
+  （**重启 DSH**）之后才会生效 —— 旧后端既不认这个设置项，也不会在巡逻时过滤。
+- 命令行等价写法（AI/脚本直接改设置时）：
+
+```json
+{ "patrol": { "storeScope": { "tiktok": ["27636170844730"] } } }
+```
+
+> 边界：范围约束的是**巡逻目标**。草稿详情里手工点「填入回复框」是人的明确动作，
+> 会打开这条草稿所属的那家店（历史草稿可能来自范围外的店）；如果连这一步也不想碰，
+> 把那家店从紫鸟账号里移除，或把店名改成带「停用」（会被自动排除，见上一节）。
 
 ### 第三个渠道：TikTok Shop（v0.7.0，**已校准**）
 
@@ -602,16 +647,20 @@ TEMU 渠道**已开启巡逻**，但校准只走到「店判定 + 后台判定 +
 
 草稿正文里**不会出现邮箱和链接** —— 亚马逊站内信会把它们拦掉，有测试断言。
 
-### 话术口径（v0.14.0）：不索要订单号，损坏走「补发配件」
+### 话术口径（v0.14.0 / 2026-11-03 追加）：不索要订单号，损坏要照片、缺件要地址
 
-两条全渠道统一的口径，五个模板族（Amazon / TikTok / 沃尔玛 / SHEIN / TEMU）与飞书邮件都适用：
+全渠道统一的口径，五个模板族（Amazon / TikTok / 沃尔玛 / SHEIN / TEMU）与飞书邮件都适用：
 
 | 场景 | 口径 | 为什么 |
 |---|---|---|
 | 任何意图 | **不向买家索要订单号** | 会话本身就带着这一单（草稿摘要里也有单号），让买家再报一遍只是多一轮往返。识别出来的单号照旧进 `summary` / 备注留痕，但不写进正文 |
-| 损坏 / 补件（`replacement`） | **直接要照片 + 承诺免费补发配件** | 模板里写死「`part only, not the whole set`」—— 补的是那一个配件，不是整包，也不要求买家寄回或付钱 |
+| 损坏（`replacement`，arrived broken / cracked） | **直接要照片 + 承诺免费补发配件** | 模板里写死「`part only, not the whole set`」—— 补的是那一个配件，不是整包，也不要求买家寄回或付钱 |
+| 缺件（少了 / 缺了某个配件） | **直接要收货地址 + 承诺免费补发那一个配件**（不再先要照片） | 缺件通常拍不出破损照片；买家已经说清缺哪个件，再要照片只是多一轮。判定要求「缺件动词 + 配件名词」同时出现，避免把「整包没到」误判成缺件 |
+| 退货（`return`） | **先给「补发配件」方案**；买家明确仍要退货时，再按平台退货路径处理 | 能不退就不退，但最终由买家决定；退款/退货流程仍「只承接、不断言」 |
 
 - 这是模板族里**唯一一处主动承诺**：`refund` / `return` / `invoice` 仍然「只承接、不断言」。
+- 缺件 / 退货先补发这两条是 **2026-11-03 追加**（提交 `315934d`）：缺件判定在 `lib/reply.js` 的
+  `looksLikeMissingParts`，各渠道模板族与回归测试同步更新（`test/reply-*.test.js` 的缺件用例）。
 - 缺订单号时的内部备注（「发送前请补上」）保留 —— 那是给复核的人看的，不是发给买家的话术。
 - 回归锁：每个渠道的 `test/reply-*.test.js` 都断言正文里不出现 order number，损坏用例断言
   `photo` / `free of charge` / `part only, not the whole set` 三件事；邮件侧在 `test/reply-mail.test.js`。
@@ -710,7 +759,212 @@ active 规则 80 条（每意图 8 条）、candidate 30 条、retired 20 条、
 
 ---
 
+## 浏览器复盘与口吻记忆（v0.19.0）
+
+v0.17 的复盘有一个结构性缺口：**插件不发送消息**，所以「这份草稿后来到底是怎么发出去的」只能靠人在插件里回填。
+现实是没人回填 —— 复盘页于是长期显示「确认样本 0、未确认率 100%」（见 v0.18 的截图），学到的东西全是间接信号。
+
+v0.19.0 补上这一环：选一个平台 + 一个时间段，插件**真的打开该平台的全部店铺**，进历史消息中心，
+把这段时间里「买家说了什么 + 我们实际发出去了什么」读回来，然后做两件事：
+
+1. **回填真实采用率**：抓到的实际回复与草稿模板做 diff，写入 `outcome`（`source: browser_observed`，
+   置信度 1.0）。周报的「确认采用率」从此有真样本；下一次周复盘就能用这些样本学规则。
+2. **蒸馏口吻记忆**：从真实回复里统计问候/落款/长度/段落/emoji/道歉与承诺习惯/常用句/按意图写法，
+   存进独立的 `learning/style.json`，生成新草稿时作为「像我们」的口吻依据。
+
+### 怎么用
+
+控制台 → **工作台 · 复盘** → 顶部「浏览器复盘 · 按周学习真实回复」：
+
+- **平台**：多选。当前只有**亚马逊**接了按周抓取能力且真机校准过；其它平台会显示「未接入 / 需现场校准」。
+- **时间段**：默认「最近 7 天（滚动）」；也可以直接选一个 ISO 周（如 `2026-W45`，取周一到周日，
+  结束日不超过今天）。
+- **两个开关**：「用真实回复更新草稿采用率」「蒸馏口吻记忆」——都可以单独关。
+- 点「打开全部店铺并学习」后，紫鸟会**逐家打开**该平台的店铺（串行，不并发），页面显示逐店进度
+  （会话数 / 回复数 / 失败原因）。跑完给出「抓到多少会话、回填多少采用结果、口吻样本多少条」，
+  并自动刷新一次周报。
+
+**只读，不发送。** 链路上没有任何发送/归档/解决/删除动作，也不往回复框输入文本；
+它只做「切到历史收件箱 → 翻页 → 点开会话 → 读 DOM → 点『載入更多』」。
+
+### 抓取是怎么做的（以亚马逊为例）
+
+- **入口**：`messaging/inbox-v3?fi=all`（历史全集）。巡逻仍然用 `fi=responseNeeded`，两条链路互不影响。
+- **分页**：列表 10 条/页、页码式翻页（没有无限滚动），按最后活动时间倒序；
+  本页最后一条早于窗口起点就停止，另加 20 页 / 60 秒保护。
+- **日期粒度**：列表日期只有「哪一天」（本店是 zh-TW「2026年11月3日」，英文店铺是 `Nov 3, 2026`），
+  所以**不能**只按列表日期筛：窗口内第一次读 thread 时按**消息时间**再过滤一遍，避免漏掉
+  「买家在窗口之后又追问」的会话。thread 时间形如 `2026年10月30日 下午10:33`（12 小时制），也兼容英文。
+- **thread**：初始只渲染最近 10 条消息，点 `kat-link[label="載入更多"]` 每次 +10，最多读到 40 条
+  （够覆盖一周的来回）；消息按时间升序。
+- **方向**：`.received-message-component` = 买家、`.sent-message-component` = 我方（真机 30/30 实测）。
+- **深链限制**：`?cc=<uuid>&fi=all` 只对「当前已加载那一页」的会话有效；更早的历史会话必须
+  翻到那一页再点行打开。所以浏览器复盘**不能**用深链，caseId 是打开会话后从 URL 里补的。
+- **容错**：SPA 切换后瞬间读到 0 条消息是常态，读到 buyer 匹配/消息出现才算数；CDP 偶发
+  `CDP_ERROR` 会重试 1–2 次；单条会话失败只跳过这一条，不影响整家店。
+
+### 回填采用率的口径
+
+- 匹配方式：草稿的 `caseId` = 抓到会话的 caseId；找不到草稿的会话只参与口吻蒸馏。
+- 取哪一条回复：草稿生成之后（±60 秒容差）的**第一条**我方消息；没有就取窗口内最后一条。
+- 结果分级沿用 v0.17：正文逐字相同 = `accepted`，有改动 = `modified`（相似度/tags/删加短语照旧计算）。
+- **人的记录优先**：如果某条草稿已经被人在插件里记录过「原样/改过发出」（`draft_button` / `ticket_sent`），
+  浏览器结果只做旁证，不覆盖人的记录。
+- 幂等：同一份回复的 `finalHash` 已记过就不再写；重跑一次浏览器复盘不会刷出重复时间线。
+
+### 口吻记忆（`learning/style.json`）
+
+存的是**聚合特征**，不是会话原文，也不是买家信息：
+
+- 长度 / 段落数 / 句子数（中位数与四分位）、语言分布；
+- 问候方式（`Hi {name},` / `Hello {name},` / `Dear {name},` / 无）、落款、署名（模板化）；
+- emoji / 感叹号 / 缩写 / 问句 / 道歉 / 承诺 / 列表使用率；第一人称（we / I）；
+- 每意图的样本数与中位长度、按意图的常用句；
+- 常用句（复用 v0.17 的「通用句」过滤：含数字/订单号/邮箱/链接/中文/姓名/地址的行一律不收）。
+
+上限：文件 ≤ 128KB；跨平台汇总（`global`）最多 120 条常用句、8 个意图桶、每桶 12 句；
+每个平台自己的桶最多 24 句、4 个意图、每桶 6 句。每次合并按新近度加权（旧数据权重 0.5^(ageDays/30)，
+至少 0.25），写入 `generations`。月压缩也会顺手归一化一次。
+
+### 分平台记忆（v0.19.1 追加）：各平台用各自的语料、回复时取各自的记忆
+
+v0.19.0 的记忆是**全局一份**。但不同平台的买家、话术、回复习惯并不一样（亚马逊站内信 vs
+TikTok 聊天 vs 沃尔玛 Customer 收件箱），混在一起学出来的「口吻」谁都不像。v0.19.1 起：
+
+**1）语料按平台分桶**
+
+| 平台 | 语料来源 | 说明 |
+|---|---|---|
+| 亚马逊 | 浏览器复盘抓到的**真实发出回复** + 周复盘里已确认发出的草稿正文 | 两路都进 `platforms.amazon` |
+| TikTok Shop / 沃尔玛 / SHEIN / TEMU | 周复盘里 **已确认发出**（浏览器实测 / 人工记录 / 工单 sent）的草稿最终正文 | 进各自的 `platforms.<id>` |
+| 新平台 | 先只有平台自己的桶；样本 < 5 条时生成回落全局汇总（会标注） | 不拿别的平台语料硬套 |
+
+- `learning/style.json` 的 `platforms` 是「平台 → 一组口吻特征」；`global` 只是跨平台汇总，
+  仅当该平台样本不足时兜底。`sources` 分别记录 browser / drafts 两路各学了多少条。
+- 去重：`learning/style-seen.json` 记 `平台|回复正文哈希`，同一份回复只学一次
+  （10 天滚动窗口 + 浏览器复盘回填会让同一份回复反复出现，不去重会被重复放大）。
+
+**2）规则也按平台建作用域**
+
+- 新学到的规则 scope 是 `platform:<平台>|intent:<意图>`，只在该平台的草稿上套用；
+  旧的 `intent:<意图>` 规则继续存在，作为跨平台兜底。优先级：平台+意图 > 跨平台意图 > global。
+- 例：亚马逊「损坏件直接要照片」的改法不会套到 TikTok 草稿上；TikTok 的改法也不会串到亚马逊。
+
+**3）生成时按平台取记忆（闭环）**
+
+- 巡逻生成某平台草稿时，`styleGuidanceFor({platform})` 优先取该平台桶（≥5 条回复），
+  否则回落 `global` 并把 `scope: 'platform' | 'global'` 写进草稿的 `reasoning.style`，
+  复盘时能看出「这封 TikTok 草稿用的是 TikTok 记忆还是还在用全局兜底」。
+- `learning.apply({platform})` 按上面的作用域优先级套规则。
+- 设置页 →「每周复盘与自动学习」新增开关 **`styleFromDrafts`**（默认开）：
+  周复盘时用已确认发出的草稿按平台训练口吻；关掉后除亚马逊（浏览器语料）外其它平台会一直是空记忆。
+
+**4）界面**
+
+复盘页「口吻记忆」面板新增**分平台表**（平台 / 样本回复 / 中位长度 / 问候 / 落款 / 来源 /
+最近更新 / 生效范围），规则列表的 scope 显示成「亚马逊 · 换货 / 补件」这样的平台+意图；
+周报新增「本次按平台新增口吻样本 N 条（亚马逊 x / TikTok y）」。
+
+### 平台支持矩阵
+
+| 平台 | 按周抓取（review） | 口吻语料来源 | 状态 |
+|---|---|---|---|
+| 亚马逊（Amazon） | ✅ | 浏览器真实回复 + 已确认草稿 | 2026-11 真机校准（fi=all、页码分页、thread 載入更多、方向判定） |
+| TikTok Shop / 沃尔玛 / SHEIN / TEMU | ❌ | 已确认发出的草稿正文（周复盘自动按平台训练） | 适配器还没有 review 能力；界面显示「未接入」并禁用浏览器抓取 |
+| 飞书邮箱 | ❌ | —（邮件有独立模板族） | 邮箱侧以后走 CLI 搜索，不适用浏览器抓取 |
+
+### 边界（v0.19.0 明确不做的）
+
+- 不抓「归档/垃圾箱里更早的年份」；窗口建议一周，最多 90 天（受分页/时间保护限制）。
+- 不点「解決案例 / 封存 / 檢舉」，不改任何平台状态；不打开回复框、不输入文本。
+- 8 家店的窗口内会话要逐条读 thread，一次复盘通常要几分钟；界面是长请求 + 逐店进度，别连点。
+- 店铺未登录时该店记失败并提示；不会自动登录亚马逊（自动登录只有沃尔玛那一路）。
+- 浏览器会话窗口默认**不自动关闭**（与巡逻一致）；要自动关店可以给接口传 `closeAfter: true`
+  （`scripts/smoke-browser-review.mjs` 有 `--close-after`）。
+- 口吻记忆**按平台分桶**、但仍是**全团队共享**：多操作员共用同一份平台记忆，不按人分桶。
+
+---
+
+## 深度回复（v0.19.0）：上下文推理 + 口吻记忆 + 可选 LLM
+
+v0.18 的草稿 = 模板 + 学到的句级规则。模板对「买家最后一句」敏感，但对**整段会话**不敏感，
+于是会出现「买家上一封已经给过照片，草稿还在要照片」「买家只回了句谢谢，草稿又追问一堆」这类问题。
+v0.19 在 builder 之后加了一条**固定顺序**的合成链（`lib/compose.js`）：
+
+```
+模板基线 → ① 上下文推理（改结构） → ② 口吻记忆（改语气） → ③ 学习规则（改句子） → ④ LLM 深写（可选，改全文）
+```
+
+- 每一层失败都**退回上一层的结果**，任何一层都不允许让巡逻失败；正文最后兜底非空。
+- 学习总开关关闭、或设置里 `reasoningEnabled: false` 时，整条链退回 v0.18 行为。
+
+### ① 上下文推理（`lib/reasoning.js`，纯函数、不接 LLM）
+
+读**完整会话**而不是最后一句，产出一份可审计的思考轨迹（进草稿详情的 `reasoning` 字段）：
+
+- 意图置信度与证据（买家改口时按最新消息覆盖主题；歧义标 `ambiguous_intent`）；
+- 买家语气/急迫度（不满、着急、困惑、致谢）、重复追问、未解决的诉求；
+- 我方历史承诺与上一封说了什么（避免前后矛盾）、多轮会话；
+- 买家已经给过照片/地址 → 不再索要；纯致谢 → 短回复收尾；有风险（退款断言、语言不符）→ 标黄。
+
+据此对模板做**安全改写**：多轮不重复完整问候、纯致谢改短、有照片不再要照片、替换问候/落款。
+硬护栏：不新增订单号/邮箱/链接/金额/时间承诺；不删除 v0.14 口径里的安全承诺句
+（`free of charge` / `part only, not the whole set`）。
+
+### ② 口吻记忆（`lib/learning/style.js`）
+
+只有 `applyMode === 'safe'` 时才套用（自动学到的东西按自动规则的信任级别用）：
+问候/落款/署名模板、目标长度、按意图的常用句。**不会**为了像人而改动事实性内容；
+模板结构不兼容时宁可不改。
+
+### ③ 学习规则（v0.17 不变）
+
+句级 drop/replace/insert 仍在这一步套用，`applyMode` 语义不变。
+
+### ④ LLM 深写（`lib/llm.js`，可选，默认关）
+
+宿主 DSH 提供 `llm` 服务时可用；插件不 import 任何 `@deepseek-ai/*` 包，靠鸭子类型调用，
+接口缺失/抛错/超时都自动降级回模板。三档（设置 → 学习 → 深度回复）：
+
+| 档位 | 行为 | 适合 |
+|---|---|---|
+| `off`（默认） | 完全不调用 LLM，行为 = 推理 + 口吻 + 规则 | 大多数机器；巡逻要快 |
+| `shadow` | 调用并生成对照稿，存进 `draft.deep.suggestion`，**不替换正文** | 先看 LLM 写得像不像再决定 |
+| `apply` | 校验通过才用 LLM 正文替换模板正文 | 已确认口径、愿意人工复核 |
+
+- prompt 里带：平台/店铺、完整会话（in/out，≤12 条）、买家诉求、订单号（**只用于推理，禁止写进正文**）、
+  公司口径（不索要订单号、损坏补发配件不寄回、退款只承接不断言）、口吻记忆、模板基线；要求返回 JSON。
+- 输出硬校验：含订单号(3-7-7)/邮箱/URL/`refund processed`/中文（买家非中文）→ 拒绝；长度 80–1600；
+  段落 ≤ 6。校验失败 = 回退模板，草稿上记 `deep.error`。
+- 单次超时可配（默认 20 秒）；巡逻是串行的，一卡就会拖住整家店，所以默认关、且永远只调一次。
+- 草稿上会记 `deep: {mode, used, shadow, model, latencyMs, suggestion, error}`；shadow 的对照稿在草稿详情里看。
+
+### 新增设置（设置 → 每周复盘与自动学习）
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `learning.browserReview.enabled` | `true` | 浏览器复盘总开关（关掉后接口 409，不会打开任何浏览器） |
+| `learning.browserReview.platforms` | `["amazon"]` | 默认勾选的平台 |
+| `learning.browserReview.maxStores` | `0` | 每次最多几家店（0 = 全部） |
+| `learning.browserReview.maxPerStore` | `50` | 每家店最多读几条会话 |
+| `learning.browserReview.saveOutcomes` | `true` | 用真实回复回填采用率 |
+| `learning.browserReview.learnStyle` | `true` | 蒸馏口吻记忆 |
+| `learning.reasoningEnabled` | `true` | 生成时是否做上下文推理 |
+| `learning.deepDraftMode` | `"off"` | `off` / `shadow` / `apply` |
+| `learning.deepDraftTimeoutMs` | `20` | LLM 单次超时（秒，5–120） |
+| `learning.styleFromDrafts` | `true` | v0.19.1：周复盘时用「已确认发出」的草稿按平台训练口吻 |
+
+### 边界
+
+- 推理与口吻都是**确定性规则**，不会凭空编造事实；真正「生成全新措辞」只有 LLM 档位才做。
+- 口吻记忆按「通用句」学，不会学买家姓名/订单/地址；多语言会话目前只统计，不生成多语言正文。
+- LLM 深写默认关：宿主的模型/额度/延迟因部署而异，开之前先用 shadow 看一批对照稿。
+- 深度回复只影响**之后新生成、或允许重新生成**的草稿；人工改过的草稿正文仍不会被覆盖。
+
+---
+
 ## 安装
+
 
 插件是标准 npm 包 + DSH bundle patch，**没有任何 `@deepseek-ai/*` 运行时依赖**，也不需要 `config:` 配置，所以同一个包在任何 DSH 实例上都能原样安装。
 
@@ -718,15 +972,17 @@ active 规则 80 条（每意图 8 条）、candidate 30 条、retired 20 条、
 
 DSH → 侧边栏 **Plugins** → 安装外部 bundle → 选择本包目录或 tarball → 启用。
 
+发布用的 `.tgz` 挂在 GitHub Releases：<https://github.com/sbw12315/dsh-customer-service-plugin/releases>（也可直接用下面的 `dsh plugin add`）。
+
 ### 方式二：`plugin_manager` 工具 / `dsh plugin`
 
 ```sh
 # 普通 profile（web、自建 profile 等）
-dsh plugin --profile <profile> add /absolute/path/to/dsh-customer-service-plugin-0.2.0.tgz
+dsh plugin --profile <profile> add /absolute/path/to/dsh-customer-service-plugin-0.20.0.tgz
 
 # desktop 这类由 Electron 独占的 profile，用它自带的 CLI
 "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh" \
-  plugin --profile desktop add /absolute/path/to/dsh-customer-service-plugin-0.2.0.tgz
+  plugin --profile desktop add /absolute/path/to/dsh-customer-service-plugin-0.20.0.tgz
 ```
 
 ### 方式三：本地开发（改完即生效）
@@ -741,7 +997,7 @@ dsh plugin --profile <profile> add link:/absolute/path/to/packages/dsh-customer-
 
 ```sh
 cd packages/dsh-customer-service-plugin
-npm pack            # 产出 dsh-customer-service-plugin-0.2.0.tgz
+npm pack            # 产出 dsh-customer-service-plugin-0.20.0.tgz
 ```
 
 ---
@@ -787,6 +1043,7 @@ npm pack            # 产出 dsh-customer-service-plugin-0.2.0.tgz
 | **CLI 附加参数** | 前置到该 CLI 的每次调用之前。飞书换身份就靠它：`--profile <profile 名>` |
 | 时区 | 生成窗口按此时区解释，默认 `Asia/Shanghai` |
 | **每周复盘与自动学习** | 开关、套用档位（off / review / safe）、周几/时间、10 天窗口；默认开启、safe。关掉后生成完全回到模板 |
+| **渠道操作范围** | 巡逻页每个平台块里的「操作范围」：固定只操作指定店铺（服务端硬限制，手动/定时巡逻都生效）；空 = 全部。v0.20.0 |
 
 ### 用别的飞书身份（profile）
 
@@ -831,8 +1088,8 @@ settings.json :  $DSH_CS_DIR                       （若设置）
 /cs/#/work/queue    工作台 · 队列   待处理工单：筛选、新建、详情、状态流转
 /cs/#/work/stats    工作台 · 统计   业务指标（工单）+ 运行指标（CLI / 体检）
 /cs/#/work/agents   工作台 · 客服用量  按客服/设备的用量与动作（平台汇总）
-/cs/#/work/learning 工作台 · 复盘   每周复盘：采用/修改、逐条结果、学习规则、记忆体压缩
-/cs/#/settings      设置            体检四卡 + CLI 路径与附加参数 + 数据目录 + SLA / 审计 + 每周复盘
+/cs/#/work/learning 工作台 · 复盘   每周复盘（草稿信号）+ 浏览器复盘（按平台/周抓真实回复）+ 口吻记忆 + 学习规则
+/cs/#/settings      设置            体检四卡 + CLI 路径与附加参数 + 数据目录 + SLA / 审计 + 每周复盘 + 浏览器复盘 / 深度回复
 ```
 
 「设置」承载配置，「工作台」承载日常操作。飞书邮件同步、规则引擎、草稿生成落地后，
@@ -939,6 +1196,35 @@ settings.json :  $DSH_CS_DIR                       （若设置）
 
 写接口同样校验 `x-cs-token`；学习接口的响应里不出现草稿正文（`/learning/outcomes` 只给截断摘要）。
 
+### 浏览器复盘与口吻记忆相关（v0.19.0 新增）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/cs/api/learning/style` | 口吻记忆（v2：`global` 汇总 + `platforms` 各平台桶 + 每意图桶）与每平台一份示例 guidance（含 `scope: platform/global`、`platformReplies`）；**不含任何会话原文** |
+| GET | `/cs/api/learning/browser/status` | 浏览器复盘状态：跑的时候是实时进度，跑完是上次摘要（逐店明细/耗时/错误） |
+| POST | `/cs/api/learning/browser/run` | **按平台 + 时间段打开店铺只读抓取**；body `{platforms, week?, from?, to?, windowDays?, stores?, maxStores?, maxPerStore?, saveOutcomes?, learnStyle?, closeAfter?}`。长请求（可能几分钟），有互斥锁（并发第二下 409） |
+| POST | `/cs/api/learning/browser/cancel` | 取消正在跑的浏览器复盘（当前店做完即停，已抓到的仍会蒸馏） |
+
+`/learning/status` 在 v0.19.0 增加 `browser`（enabled/running/platforms/lastRun/style）与
+`deepDraft`（mode/available）两个字段；`/meta` 增加能力位 `learning.browser`，旧后端下前端不画
+「打开全部店铺并学习」。浏览器复盘路由只做参数转发，选择器/分页/窗口过滤全在适配器和采集器里。
+
+v0.19.1 起：`/learning/status` 的 `style` 增加 `platforms[]`（每项含 id/label/replies/lengthMedian/
+greeting/closing/browserReplies/draftsReplies/lastAt）与顶层 `styleFromDrafts`；`/learning/profile`
+的每条规则增加 `scopeInfo: {global, platform, intent}`；周报增加 `styleChanges: {replies, platforms}`。
+`script/smoke-browser-review.mjs` 不受影响（它只读展示，不写学习目录）。
+
+### 渠道固定操作范围相关（v0.20.0 新增）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/cs/api/patrol` | `channels[*].storeScope`：该渠道的固定操作范围（`[]` = 全部）；界面据此画「操作范围」并决定默认勾选 |
+| POST | `/cs/api/settings` | `patrol.storeScope`：`Record<渠道 id, string[]>`；**按渠道合并**（只提交一个渠道不会抹掉别的），传 `[]` 清除该渠道 |
+| GET | `/cs/api/meta` | 能力位 `patrol.storeScope`；旧后端缺这个位时前端不画「操作范围」区块并提示重启 DSH |
+
+服务端在 `lib/patrol.js` 的 execute 里对 `listSources()` 的结果做硬过滤：范围虽然存在设置里，
+但**巡逻才是执行点** —— 即使前端/脚本显式传了范围外的 `sourceIds`，也不会打开那家店。
+
 ## 数据文件
 
 ```
@@ -953,11 +1239,16 @@ settings.json :  $DSH_CS_DIR                       （若设置）
 <dataDir>/learning/state.json    上次复盘/压缩、已处理草稿指纹、lastError
 <dataDir>/learning/weeks/*.json  最近 12 份周报
 <dataDir>/learning/seasonal.json 去年同期聚合（最多 3 个 ISO 年）
+<dataDir>/learning/style.json  口吻记忆 v2（跨平台汇总 + 各平台桶；≤ 128KB，无原文）
+<dataDir>/learning/style-seen.json 口吻语料指纹（平台|回复哈希，同一份回复只学一次）
+<dataDir>/learning/browser/last.json 最近一次浏览器复盘摘要（逐店计数/错误，无原文）
 ```
 
 审计只写元数据（事件类型、CLI 名、成功与否、耗时、错误类型），**不写邮件正文、
 不写收件人、不写任何 token**；测试里有显式断言。学习记忆只存聚合数字和通用短语，
 不存买家姓名、地址、订单号或整段正文（`/learning/outcomes` 的摘要只用于界面展示）。
+浏览器复盘抓到的会话**只在内存里**参与蒸馏与 diff，跑完即丢：落盘的只有计数、脱敏后的
+口吻特征与通用句、以及草稿的 `outcome` 统计（相似度/标签/哈希）。
 
 同步专用的文件（只有开启上报后才出现）：
 
@@ -1065,7 +1356,7 @@ package.json          标准 npm 包 + dsh.bundle.patch + dsh.client
 cordis.patch.yml      一行挂载两个半边（没有 config，全部设置走 settings.json）
 lib/index.js          Host 半：路由表、体检、CLI 探测与调用、审计埋点
 lib/patrol.js         巡逻引擎：串行跑全部目标（店铺/邮箱），生成草稿并入队（无发送通路）
-lib/platforms/amazon.js  Amazon 适配器：店铺筛选、页面脚本、选择器、深链
+lib/platforms/amazon.js  Amazon 适配器：店铺筛选、页面脚本、选择器、深链；v0.19 追加按周历史抓取（fi=all）
 lib/platforms/tiktok.js  TikTok Shop 适配器：同上；选择器已在真实店铺校准（见「第三个渠道」）
 lib/platforms/walmart.js 沃尔玛适配器：同上；**部分校准**（列表容器/消息元素仍是兜底候选，见「第四个渠道」）
 lib/platforms/shein.js   SHEIN 适配器：登录判据 + chat工作台读数（会话行/正文未校准，见「第五个渠道」）
@@ -1077,9 +1368,14 @@ lib/reply-tiktok.js   TikTok 草稿生成：复用亚马逊的意图体系，但
 lib/reply-walmart.js  沃尔玛草稿生成：15 位订单号口径；退货/退款**只承接不断言**（人工核实后才发）
 lib/ziniao.js         紫鸟CLI 调用封装：定位缓存、附加参数、{ok,data} 信封解包
 lib/stats.js          统计口径（业务组 + 运行组，服务端统一算）
-lib/learning.js       每周复盘/每月压缩编排：窗口、权重、去年同期、调度、规则生命周期
+lib/learning.js       每周复盘/每月压缩编排：窗口、权重、去年同期、调度、规则生命周期；v0.19 增加浏览器复盘编排
 lib/learning/diff.js  回复 diff 纯函数：归一化、段落/句子 diff、相似度、标签、通用短语过滤
 lib/learning/profile.js 学习规则存储：套用护栏、上限裁剪、月度衰减/去重
+lib/learning/style.js 口吻记忆：从真实回复蒸馏 tone/结构/常用句（脱敏，≤ 96KB，纯函数优先）
+lib/collect/review.js 浏览器复盘编排器：逐店/逐会话抓取、窗口过滤、进度与取消（平台无关）
+lib/reasoning.js      上下文推理：整段会话 → 意图置信度/语气/已给信息/承诺 → 安全改稿（纯函数）
+lib/llm.js            宿主 llm 服务的可选适配 + 输出硬校验；不可用/超时/校验失败全部降级
+lib/compose.js        草稿合成链：模板 → 推理 → 口吻 → 学习规则 →（可选）LLM 深写
 lib/store/audit.js    活动审计：按天分片、窗口读取、保留期清理
 lib/store/queue.js    工单队列：单文档、原子写、状态机、rev 乐观锁
 lib/store/drafts.js   草稿库：单文档、原子写、caseId 去重、纯文本副本
@@ -1112,6 +1408,8 @@ node scripts/smoke-walmart.mjs --list             # 列账号下的沃尔玛店�
 node scripts/smoke-walmart.mjs --store=<id>       # 沃尔玛校准侦察：候选选择器命中表 + 适配器实跑（不填不发）
 node scripts/smoke-temu.mjs --list                # 列账号下的 TEMU 店铺（含各自走哪套后台）
 node scripts/smoke-temu.mjs --store=<id> --open   # TEMU 校准侦察：摆好登录页并切到「手机号登录」，再打客服入口候选
+node scripts/smoke-browser-review.mjs --week=2026-W45 --max-stores=1 --max-per-store=5
+                                  # 浏览器复盘实跑（只读）：打开亚马逊店铺抓真实回复、打印摘要与口吻预览，不写数据目录
 npm pack                          # 产出可分发到其它 DSH 的 tarball
 ```
 
@@ -1126,6 +1424,19 @@ subprocess 服务（`argv[0]` 是可执行文件、env 覆盖、collect 模式�
 node scripts/smoke-patrol.mjs --stores=<id1>,<id2>   # 只巡逻指定店铺
 node scripts/smoke-patrol.mjs --max-stores=3         # 最多扫 3 家
 node scripts/smoke-patrol.mjs --close-after
+```
+
+`scripts/smoke-browser-review.mjs` 与控制台「打开全部店铺并学习」走**同一套代码**
+（`lib/collect/review.js` + `lib/platforms/amazon.js` 的 review 能力），只是把结果打到终端、
+**不写草稿库/学习目录**，适合：
+① 校准选择器（改版后先跑它看还读不读得到）；② 抓取前确认「这个周到底有多少条已回复会话」；
+③ 看口吻蒸馏的预览（长度/问候/落款/常用句）。常用参数：
+
+```sh
+node scripts/smoke-browser-review.mjs --week=2026-W45
+node scripts/smoke-browser-review.mjs --days=7 --platform=amazon
+node scripts/smoke-browser-review.mjs --stores=<id1>,<id2> --max-per-store=10
+node scripts/smoke-browser-review.mjs --week=2026-W44 --close-after   # 读完关店
 ```
 
 `scripts/check-plugin.mjs` 是给**正在运行的实例**做体检的：判断它加载的到底是新模块还是
@@ -1309,6 +1620,9 @@ Host 半就是 `lib/index.js`，Client 半就是手写的 `lib/client.js`
 - **巡逻链路上不存在发送动作**：`lib/patrol.js` 与 `lib/platforms/amazon.js` 只做读页面、
   写草稿、入队；Amazon 剧本的 `submit` 永久 `verified=false / never=true / selector=""`。
   这是被 `test/amazon.test.js` 与 `test/routes.test.js` 显式断言的，不是口头承诺。
+- **浏览器复盘同样只读**（v0.19.0）：只允许切历史收件箱、翻页、点开会话、点「載入更多」；
+  **不点**发送/解決案例/封存/檢舉，不往回复框输入任何文本，不改平台任何状态。
+  抓到的会话原文只在内存里参与蒸馏，落盘的是计数、脱敏特征与统计哈希。
 
 ---
 
@@ -1374,6 +1688,26 @@ Host 半就是 `lib/index.js`，Client 半就是手写的 `lib/client.js`
   `/cs/` iframe，`keepMounted` 不丢状态）、对话头部「客服」按钮、右侧栏 guide 卡片；
   右侧栏服务不存在时整段跳过，左侧浮层/主区面板/直连 `/cs/` 全部保留。测试在
   `test/client.test.js` 的右侧栏用例里锁住「可选用例不影响旧入口」。
+- **v0.19.0：浏览器复盘 + 口吻记忆 + 深度回复** —— ①复盘页新增「按平台 + 时间段打开全部店铺只读抓取」：
+  亚马逊 2026-11 真机校准历史消息链路（`fi=all`、10 条/页页码翻页、thread「載入更多」、zh-TW 日期、
+  `received/sent-message-component` 方向判定）；抓到的真实回复回填 `outcome.source=browser_observed`
+  （置信度 1.0，人的记录优先、按 finalHash 幂等），并蒸馏 `learning/style.json` 口吻记忆（≤96KB、脱敏）。
+  ②新增 `lib/compose.js` 合成链：模板 → `lib/reasoning.js` 上下文推理（整段会话/改口/已给信息/承诺，
+  安全改稿）→ 口吻记忆（safe 档）→ v0.17 学习规则 → 可选 `lib/llm.js` 深写（off/shadow/apply，输出硬校验、
+  失败回退）。③草稿新增 `reasoning / styleVersion / deep` 字段；新增 4 条 `/learning/browser/*` 与
+  `/learning/style` 接口、能力位 `learning.browser`、`scripts/smoke-browser-review.mjs` 实跑脚本。
+  仍然**只生成草稿、不发送；浏览器复盘只读**。
+- **v0.19.1：分平台记忆** —— 口吻记忆 `style.json` 升级 v2：`platforms` 按平台分桶
+  （亚马逊=浏览器真实回复 + 已确认草稿；其它平台=周复盘里已确认发出的草稿正文），
+  `global` 只作样本不足时的冷启动兜底；新增 `buildStyleBatchFromReplies` 与
+  `style-seen.json` 语料指纹（同一份回复只学一次）。学习规则作用域扩为
+  `platform:<平台>|intent:<意图>`（优先级：平台+意图 > 跨平台意图 > global）。
+  生成草稿时按平台取对应记忆，`scope` 写进草稿 `reasoning.style` 留痕；
+  设置新增 `learning.styleFromDrafts`；复盘页口吻记忆面板与规则列表分平台展示。
+- **v0.20.0：渠道固定操作范围（`patrol.storeScope`）** —— 巡逻页每个平台块新增「操作范围」：
+  固定后，这个渠道的手动巡逻 / 单渠道重新扫描 / 定时巡检都被服务端裁剪到指定店铺
+  （范围外的店不会被打开，也不会生成草稿）；不配 / 清空则为全部。现场用例：TikTok 只操作
+  `Tiktok-FUSOU-客服主号`。新增能力位 `patrol.storeScope`，旧后端下前端不画该区块并提示重启 DSH。
 - 仍未做：点击式校准模式（页面上点选回填）；沃尔玛会话级深链**实测不存在**，恒不编链接；
   TEMU 的会话工作台入口与会话行 / 正文选择器（见「第六个渠道」的接入清单）。
 - Phase 4：订单与物流查询、评价回复、售后与退款工单。

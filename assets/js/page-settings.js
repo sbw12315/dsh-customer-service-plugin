@@ -479,6 +479,19 @@ const LEARNING_MODE_LABEL = {
 /** 周几：值仍然是 ISO 的 1..7（周一 = 1），界面显示中文。 */
 const WEEKDAY_LABEL = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 
+/** 深度回复模式（v0.19）：协议值 off / shadow / apply，界面上只出现中文。 */
+const DEEP_MODE_ENTRIES = [
+  ['off', '关闭（只走模板草稿）'],
+  ['shadow', '影子（调用模型但只记录，不替换正文）'],
+  ['apply', '启用（用模型深写替换模板正文）'],
+];
+const DEEP_MODE_LABEL = { off: '关闭', shadow: '影子', apply: '启用' };
+
+/** 浏览器复盘（v0.19）：平台清单拿不到时的保底项，数值默认与契约 §3.1 / §6.3 一致。 */
+const BROWSER_PLATFORM_FALLBACK = [{ id: 'amazon', label: '亚马逊', supported: true, defaultOn: true }];
+const BROWSER_MAX_PER_STORE = 50;
+const BROWSER_MAX_STORES = 0;
+
 /**
  * 建一个带 id 的下拉。
  * dom.select 没有 id 参数，而保存时要按 id 取值 —— 这里自己拼一个，选项形状与它保持一致。
@@ -502,6 +515,18 @@ function learningStatusRows(status) {
   const rules = memory.rules && typeof memory.rules === 'object' ? memory.rules : {};
   const quality = status.dataQuality && typeof status.dataQuality === 'object' ? status.dataQuality : {};
   const hasQuality = quality.confirmed !== undefined || quality.proxy !== undefined;
+  // v0.19 的新摘要：口吻记忆 / 浏览器复盘 / 深度回复（旧后端没有就整行跳过）。
+  const browser = status.browser && typeof status.browser === 'object' ? status.browser : null;
+  const style = browser?.style && typeof browser.style === 'object' ? browser.style : null;
+  const lastRun = browser?.lastRun && typeof browser.lastRun === 'object' ? browser.lastRun : null;
+  const deep = status.deepDraft && typeof status.deepDraft === 'object' ? status.deepDraft : null;
+  const styleText = style
+    ? [
+      Number.isFinite(Number(style.replies)) ? num(style.replies) + ' 条样本' : null,
+      Number.isFinite(Number(style.bytes)) ? num(style.bytes) + ' 字节' : null,
+      style.version !== null && style.version !== undefined ? 'v' + num(style.version) : null,
+    ].filter(Boolean).join(' · ')
+    : null;
   return kv([
     ['上次复盘', status.lastWeeklyAt ? dateTime(status.lastWeeklyAt) + '（' + relative(status.lastWeeklyAt) + '）' : '还没跑过'],
     ['下次复盘', status.nextWeeklyAt ? dateTime(status.nextWeeklyAt) + '（' + relative(status.nextWeeklyAt) + '）' : null],
@@ -519,7 +544,69 @@ function learningStatusRows(status) {
           + ' · 观察修改 ' + num(quality.observedEdits) + ' · 未确认 ' + num(quality.unconfirmed)
         : null,
     ],
+    ['口吻记忆', styleText || null],
+    ['浏览器复盘', lastRun
+      ? (lastRun.finishedAt
+        ? dateTime(lastRun.finishedAt) + '（' + relative(lastRun.finishedAt) + '）'
+        : '上次状态 ' + (lastRun.status ?? DASH))
+      : null],
+    ['深度回复', deep
+      ? (DEEP_MODE_LABEL[deep.mode] ?? deep.mode ?? DASH)
+        + '（' + (deep.available === true ? 'LLM 可用' : deep.available === false ? 'LLM 不可用' : 'LLM 状态未知') + '）'
+      : null],
   ]);
+}
+
+/**
+ * 浏览器复盘默认平台的多选 chips。
+ *
+ * 保存时按容器 id=learning-browser-platforms 里的复选框统一读（见 learningPatch），
+ * 所以每个复选框除了 id 还带 data-platform，避免从拼接的 id 字符串里再拆一次。
+ * @param {Array<object>} platforms - 平台清单。
+ * @param {string[]} selected - 已选平台 id。
+ * @returns {HTMLElement} chips 容器。
+ */
+function browserPlatformChips(platforms, selected) {
+  const list = Array.isArray(platforms) && platforms.length > 0 ? platforms : BROWSER_PLATFORM_FALLBACK;
+  const chosen = Array.isArray(selected) ? selected : [];
+  return node(
+    'div',
+    { class: 'chips browser-platforms', id: 'learning-browser-platforms' },
+    list.map((platform) => {
+      const supported = platform.supported !== false;
+      const active = chosen.includes(platform.id);
+      return node(
+        'label',
+        {
+          class: 'chip browser-chip' + (active ? ' is-active' : '') + (supported ? '' : ' is-disabled'),
+          title: platform.note || (supported ? '' : '这个平台还没有接入复盘能力'),
+        },
+        [
+          node('input', {
+            type: 'checkbox',
+            id: 'learning-browser-platform-' + platform.id,
+            dataset: { platform: platform.id },
+            checked: active,
+            disabled: !supported,
+            onchange: (event) => {
+              // chip 的选中观感跟着复选框走，省一次整页重画。
+              const chip = event.target.closest('.chip');
+              if (chip) chip.classList.toggle('is-active', event.target.checked);
+            },
+          }),
+          node('span', { text: platform.label ?? platform.id }),
+          !supported ? badge('未接入', 'idle') : platform.verified === false ? badge('需现场校准', 'warn') : null,
+        ],
+      );
+    }),
+  );
+}
+
+/** LLM 可用性徽章：true / false / 未知（读不到 /learning/status 时是「未知」，不急着说不可用）。 */
+function deepAvailabilityBadge(available) {
+  if (available === true) return badge('LLM 可用', 'ok');
+  if (available === false) return badge('LLM 不可用', 'warn');
+  return badge('LLM 状态未知', 'idle');
 }
 
 /** 「每周复盘与自动学习」卡片。 */
@@ -529,12 +616,68 @@ function learningCard() {
   const schedule = settings.schedule && typeof settings.schedule === 'object' ? settings.schedule : {};
   const enabled = status ? status.enabled !== false : settings.enabled !== false;
   const windowDays = Number.isFinite(Number(settings.windowDays)) ? Number(settings.windowDays) : 10;
+  // v0.19：浏览器复盘 / 深度回复的当前值（旧设置文件没有这些键 → 用契约默认）。
+  const browserReview = settings.browserReview && typeof settings.browserReview === 'object' ? settings.browserReview : {};
+  const browserEnabled = browserReview.enabled !== false;
+  const browserPlatformList = Array.isArray(status?.browser?.platforms) && status.browser.platforms.length > 0
+    ? status.browser.platforms.filter(
+      (platform) => platform && typeof platform === 'object' && typeof platform.id === 'string' && platform.id,
+    )
+    : BROWSER_PLATFORM_FALLBACK;
+  const savedPlatforms = Array.isArray(browserReview.platforms)
+    ? browserReview.platforms.filter((id) => typeof id === 'string' && id)
+    : null;
+  const defaultPlatforms = savedPlatforms !== null
+    ? savedPlatforms
+    : browserPlatformList
+      .filter((platform) => platform.defaultOn !== false && platform.supported !== false)
+      .map((platform) => platform.id);
+  const maxPerStore = Number.isInteger(Number(browserReview.maxPerStore))
+    ? Number(browserReview.maxPerStore)
+    : BROWSER_MAX_PER_STORE;
+  const maxStores = Number.isInteger(Number(browserReview.maxStores))
+    ? Number(browserReview.maxStores)
+    : BROWSER_MAX_STORES;
+  const deepMode = typeof settings.deepDraftMode === 'string' && DEEP_MODE_LABEL[settings.deepDraftMode]
+    ? settings.deepDraftMode
+    : 'off';
+  const deepTimeout = Number.isFinite(Number(settings.deepDraftTimeoutMs))
+    ? Number(settings.deepDraftTimeoutMs)
+    : 20;
+  const reasoningEnabled = settings.reasoningEnabled !== false;
+  // v0.19.1：周复盘是否用「已确认发出」的草稿按平台训练口吻（默认开；状态里给了就用状态的）。
+  const styleFromDrafts = typeof status?.styleFromDrafts === 'boolean'
+    ? status.styleFromDrafts
+    : settings.styleFromDrafts !== false;
+  // LLM 可用性来自 /learning/status 的 deepDraft.available：不可用时把模式下拉置灰并说明原因。
+  const deepAvailable = status?.deepDraft && typeof status.deepDraft === 'object'
+    ? status.deepDraft.available
+    : undefined;
   const field = (label, inputNode, hint) =>
     node('label', { class: 'field' }, [
       node('span', { class: 'field-label', text: label }),
       inputNode,
       hint ? node('span', { class: 'field-hint', text: hint }) : null,
     ]);
+  const check = (label, id, checked, hint) =>
+    node('label', { class: 'field field-check' }, [
+      node('input', { type: 'checkbox', id, checked }),
+      node('span', { class: 'field-label', text: label }),
+      hint ? node('span', { class: 'field-hint', text: hint }) : null,
+    ]);
+  const numberField = (label, id, value, min, max, hint) =>
+    field(
+      label,
+      node('input', {
+        type: 'number',
+        id,
+        min: String(min),
+        max: String(max),
+        step: '1',
+        value: String(value),
+      }),
+      hint,
+    );
 
   const body = [];
   if (status) body.push(learningStatusRows(status));
@@ -560,8 +703,9 @@ function learningCard() {
   body.push(
     node('div', {
       class: 'muted',
-      text: '复盘只在本地读草稿与学习记忆：不打开浏览器、不发送任何消息；学到的规则仍要人工复核过才会发出。'
-        + '关掉开关后草稿生成完全回到模板，已学到的规则保留在本地。',
+      text: '每周复盘只在本地读草稿与学习记忆，不打开浏览器、不发送任何消息；下面的「浏览器复盘」由你在复盘页手动开始，'
+        + '才会逐店打开紫鸟窗口只读抓取真实回复。学到的规则仍要人工复核过才会发出。'
+        + '关掉学习开关后草稿生成完全回到模板，已学到的规则保留在本地。',
     }),
   );
   body.push(
@@ -613,6 +757,138 @@ function learningCard() {
         }),
         '每次复盘回看最近多少天的草稿与人工修改（7–30 天）。',
       ),
+    ]),
+  );
+
+  // v0.19：浏览器复盘 —— 打开店铺只读抓取真实回复，再蒸馏成口吻记忆。
+  const deepModeSelect = idSelect('learning-deep-draft-mode', DEEP_MODE_ENTRIES, deepMode);
+  // 不可用时置灰：让人一眼看出「不是没保存，是宿主没有模型服务」，而不是对着下拉来回点。
+  if (deepAvailable === false) deepModeSelect.disabled = true;
+  body.push(
+    node('div', { class: 'settings-group' }, [
+      node('div', { class: 'settings-group-head' }, [
+        node('h3', { text: '浏览器复盘（按周学习真实回复）' }),
+        badge(browserEnabled ? '已开启' : '已关闭', browserEnabled ? 'ok' : 'idle'),
+        status?.browser?.running === true ? badge('抓取中', 'warn') : null,
+      ]),
+      node('div', {
+        class: 'muted',
+        text: '打开该平台的全部店铺，只读抓取买家消息与我们实际发出的回复；不发送、不修改平台数据。'
+          + '跑的时候会真的打开紫鸟窗口，逐店串行，可能要十几分钟。',
+      }),
+      node('div', { class: 'field-row' }, [
+        field(
+          '启用浏览器复盘',
+          node('span', { class: 'field-inline' }, [
+            node('input', { type: 'checkbox', id: 'learning-browser-enabled', checked: browserEnabled }),
+            node('span', { class: 'field-inline-note', text: browserEnabled ? '已开启' : '已关闭' }),
+          ]),
+          '关闭后复盘页的浏览器复盘区块只能看上次结果；已有的口吻记忆与每周复盘不受影响。',
+        ),
+        node('div', { class: 'field' }, [
+          node('span', { class: 'field-label', text: '默认平台（可多选）' }),
+          browserPlatformChips(browserPlatformList, defaultPlatforms),
+          node('span', {
+            class: 'field-hint',
+            text: '复盘页默认勾选这些平台；运行时也可以临时改。未接入的平台不能选。',
+          }),
+        ]),
+      ]),
+      node('div', { class: 'field-row' }, [
+        numberField(
+          '每店最多读取会话数',
+          'learning-browser-max-per-store',
+          maxPerStore,
+          1,
+          200,
+          '每打开一家店最多读多少条有真实回复的会话（1–200，默认 50）。',
+        ),
+        numberField(
+          '每次最多店铺数',
+          'learning-browser-max-stores',
+          maxStores,
+          0,
+          500,
+          '0 = 全部店铺；按店铺列表顺序截断。',
+        ),
+      ]),
+      node('div', { class: 'field-row' }, [
+        check(
+          '用真实回复更新草稿采用率',
+          'learning-browser-save-outcomes',
+          browserReview.saveOutcomes !== false,
+          '把实际发出的回复与本地草稿对上，作为采用 / 修改信号。',
+        ),
+        check(
+          '蒸馏口吻记忆',
+          'learning-browser-learn-style',
+          browserReview.learnStyle !== false,
+          '只存聚合数字与脱敏后的通用句，不存买家姓名、订单号与整段原文。',
+        ),
+      ]),
+    ]),
+  );
+
+  // v0.19.1：分平台口吻记忆 —— 周复盘把「已确认发出」的草稿按平台蒸馏成各自的口吻。
+  body.push(
+    node('div', { class: 'settings-group' }, [
+      node('div', { class: 'settings-group-head' }, [
+        node('h3', { text: '分平台口吻记忆' }),
+        badge(styleFromDrafts ? '已开启' : '已关闭', styleFromDrafts ? 'ok' : 'idle'),
+      ]),
+      node('div', {
+        class: 'muted',
+        text: '口吻记忆按平台分开训练：亚马逊用浏览器复盘抓到的真实回复，其它平台（TikTok Shop / 沃尔玛 / SHEIN / TEMU）'
+          + '用周复盘里「已确认发出」的草稿正文；回复某个平台时只调用该平台的记忆，样本不足 5 条才回落跨平台汇总。',
+      }),
+      node('div', { class: 'field-row' }, [
+        check(
+          '用已确认发出的草稿按平台训练口吻',
+          'learning-style-from-drafts',
+          styleFromDrafts,
+          '关掉后周复盘不再从草稿蒸馏口吻（浏览器复盘学到的真实回复不受影响）；已有的口吻记忆保留。',
+        ),
+      ]),
+    ]),
+  );
+
+  // v0.19：深度回复 —— 上下文推理 + 可选的 LLM 深写（宿主没有 llm 服务时纯降级）。
+  body.push(
+    node('div', { class: 'settings-group' }, [
+      node('div', { class: 'settings-group-head' }, [
+        node('h3', { text: '深度回复（LLM 可选）' }),
+        deepAvailabilityBadge(deepAvailable),
+      ]),
+      node('div', {
+        class: 'muted',
+        text: '生成草稿前先做上下文推理；宿主有 llm 服务且模式不是「关闭」时，再把模板草稿交给模型深写一遍。'
+          + '没有 llm 服务、超时或输出校验不通过时都会自动退回模板，不影响巡逻。',
+      }),
+      node('div', { class: 'field-row' }, [
+        field(
+          '深度回复模式',
+          deepModeSelect,
+          deepAvailable === false
+            ? '宿主当前没有可用的 llm 服务：即使选「启用」也会退回模板。'
+            : 'off 只做模板；shadow 只记录模型输出不替换；apply 用模型深写替换模板（输出会过安全校验）。',
+        ),
+        numberField(
+          '模型调用超时（秒）',
+          'learning-deep-draft-timeout',
+          deepTimeout,
+          5,
+          120,
+          '5–120 秒，默认 20；超时或校验失败都退回模板。',
+        ),
+      ]),
+      node('div', { class: 'field-row' }, [
+        check(
+          '生成时做上下文推理',
+          'learning-reasoning-enabled',
+          reasoningEnabled,
+          '把完整会话、买家诉求与策略分析存进草稿的 reasoning 字段，供复盘页与深写参考；不影响正文模板。',
+        ),
+      ]),
     ]),
   );
 
@@ -742,9 +1018,15 @@ function settingsForm() {
 /**
  * 从学习卡里读出一份 learning 补丁。
  *
- * 先在浏览器里把 HH:MM 与 7–30 天的窗口拦一道：服务端对非法值会**静默退回默认**，
- * 人看到的却是「已保存」—— 下次复盘时间没变还查不出原因。所以这里宁可当场报错。
- * schedule 只提交 weekday/time 两个可编辑项；monthlyDay/monthlyTime 由服务端的部分合并保留。
+ * 先在浏览器里把 HH:MM、7–30 天的窗口、浏览器复盘与深度回复的数值拦一道：
+ * 服务端对非法值会**静默退回默认**，人看到的却是「已保存」—— 下次复盘时间没变还查不出原因。
+ * 所以这里宁可当场报错。schedule 只提交 weekday/time 两个可编辑项；
+ * monthlyDay/monthlyTime 由服务端的部分合并保留。
+ *
+ * v0.19 起补丁里多了三块（旧字段一个不少，服务端按 learning 块逐键合并）：
+ *   browserReview{enabled,platforms,maxPerStore,maxStores,saveOutcomes,learnStyle}
+ *   deepDraftMode / deepDraftTimeoutMs / reasoningEnabled
+ * v0.19.1 再加一个 styleFromDrafts（周复盘用已确认发出的草稿按平台训练口吻）。
  * @returns {object|null} 合法时返回补丁；不合法返回 null（并已 toast）。
  */
 function learningPatch() {
@@ -759,6 +1041,39 @@ function learningPatch() {
     return null;
   }
   const weekday = Number(fieldValue('learning-weekday'));
+
+  // ── v0.19：浏览器复盘 ──────────────────────────────────────────────────
+  const maxPerStore = Number(fieldValue('learning-browser-max-per-store'));
+  if (!Number.isInteger(maxPerStore) || maxPerStore < 1 || maxPerStore > 200) {
+    toast('每店最多读取会话数要在 1–200 之间', 'error');
+    return null;
+  }
+  const maxStores = Number(fieldValue('learning-browser-max-stores'));
+  if (!Number.isInteger(maxStores) || maxStores < 0 || maxStores > 500) {
+    toast('每次最多店铺数要填 0–500（0 = 全部）', 'error');
+    return null;
+  }
+  const platforms = [...document.querySelectorAll('#learning-browser-platforms input[type="checkbox"]')]
+    .filter((box) => box.checked && !box.disabled)
+    .map((box) => box.dataset?.platform)
+    .filter((id) => typeof id === 'string' && id);
+  if (platforms.length === 0) {
+    toast('默认平台至少选一个', 'error');
+    return null;
+  }
+
+  // ── v0.19：深度回复（LLM 可选） ────────────────────────────────────────
+  const deepMode = fieldValue('learning-deep-draft-mode') || 'off';
+  if (!DEEP_MODE_ENTRIES.some(([value]) => value === deepMode)) {
+    toast('深度回复模式只能是 off / shadow / apply', 'error');
+    return null;
+  }
+  const deepTimeoutMs = Number(fieldValue('learning-deep-draft-timeout'));
+  if (!Number.isInteger(deepTimeoutMs) || deepTimeoutMs < 5 || deepTimeoutMs > 120) {
+    toast('模型调用超时要在 5–120 秒之间', 'error');
+    return null;
+  }
+
   return {
     enabled: document.getElementById('learning-enabled')?.checked === true,
     applyMode: fieldValue('learning-apply-mode') || 'review',
@@ -767,6 +1082,20 @@ function learningPatch() {
       weekday: Number.isInteger(weekday) && weekday >= 1 && weekday <= 7 ? weekday : 1,
       time,
     },
+    // 浏览器复盘：字段名按 Lead 对齐后的契约（deepDraftTimeoutMs 名字带 Ms，但单位仍是秒）。
+    browserReview: {
+      enabled: document.getElementById('learning-browser-enabled')?.checked === true,
+      platforms,
+      maxPerStore,
+      maxStores,
+      saveOutcomes: document.getElementById('learning-browser-save-outcomes')?.checked === true,
+      learnStyle: document.getElementById('learning-browser-learn-style')?.checked === true,
+    },
+    deepDraftMode: deepMode,
+    deepDraftTimeoutMs: deepTimeoutMs,
+    reasoningEnabled: document.getElementById('learning-reasoning-enabled')?.checked === true,
+    // v0.19.1：周复盘按平台从「已确认发出」的草稿蒸馏口吻。
+    styleFromDrafts: document.getElementById('learning-style-from-drafts')?.checked === true,
   };
 }
 

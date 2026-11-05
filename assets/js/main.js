@@ -104,7 +104,21 @@ const HOST_CONTRACT = {
   // learning.weekly：复盘页靠 /learning/status、/learning/report、/learning/profile 与草稿的
   // outcome 字段画出来。旧后端没有这几条路由与字段（页面会整块空着），所以必须靠能力位认出来，
   // 让顶部直接提示重启 DSH —— 后端在 lib/index.js 的 /meta 里报同一个名字。
-  capabilities: ['drafts.delete', 'patrol.autoPerChannel', 'patrol.channelSwitch', 'sync.identity', 'learning.weekly'],
+  // learning.browser（v0.19.0）：复盘页的「浏览器复盘 / 口吻记忆」靠 /learning/browser/*、
+  // /learning/style 才可用。旧后端缺这几条路由时只该提示重启，而不是等人点完按钮等十分钟。
+  // patrol.storeScope（v0.20）：巡逻页的「操作范围」靠 /patrol 的 channels[*].storeScope 与
+  // POST /settings 的 patrol.storeScope 才画得出来。旧后端没有这两个字段、也不认这个设置项：
+  // 区块会整块不画，而人配了范围却不会生效 —— 不提示的话只会以为「这个功能没做」，
+  // 所以必须靠能力位在顶部明说「后端还是旧版本，请重启 DSH」。
+  capabilities: [
+    'drafts.delete',
+    'patrol.autoPerChannel',
+    'patrol.channelSwitch',
+    'patrol.storeScope',
+    'sync.identity',
+    'learning.weekly',
+    'learning.browser',
+  ],
 };
 
 /** 错配时把「缺了什么」记下来，贴在提示里，避免使用者只看到一句 404。 */

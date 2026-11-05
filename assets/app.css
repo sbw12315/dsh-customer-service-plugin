@@ -2388,3 +2388,199 @@ input[type="password"]:focus {
     transition-duration: 0.001ms !important;
   }
 }
+
+/* ── 15. 浏览器复盘与口吻记忆（v0.19，追加在最后，只新增选择器） ─────────
+ * 复盘页的「浏览器复盘」与「口吻记忆」、设置页学习卡里的两组新设置。
+ * 全部用设计令牌与 color-mix：明暗两套共用同一份规则，不新起配色。 */
+
+/* 可点的小方块（平台多选 / 常用句复制）：既是 <button> 也是 <label>，所以字体要显式继承。 */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 1px solid var(--cs-border);
+  border-radius: 999px;
+  background: var(--cs-bg-inset);
+  color: var(--cs-text-dim);
+  font: inherit;
+  font-size: var(--cs-fs-sm);
+  line-height: 1.5;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.chip:hover:not(:disabled):not(.is-disabled) {
+  border-color: var(--cs-border-strong);
+  background: var(--cs-bg-raised);
+  color: var(--cs-text);
+}
+
+.chip.is-active {
+  border-color: color-mix(in srgb, var(--cs-brand) 55%, transparent);
+  background: var(--cs-brand-soft);
+  color: var(--cs-brand-text);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cs-brand) 25%, transparent);
+}
+
+.chip:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--cs-brand-ring);
+}
+
+.chip:disabled,
+.chip.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.chip .badge {
+  pointer-events: none;
+}
+
+/* 平台多选一排。 */
+.browser-platforms {
+  margin: 6px 0 2px;
+}
+
+/* 设置页里的平台 chip 里包着复选框：缩成普通方块，观感与巡逻页的店铺 chip 一致。 */
+.browser-chip input[type="checkbox"] {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  border: 1.5px solid var(--cs-control-border);
+  border-radius: 4px;
+  background: var(--cs-bg-raised) center / 10px no-repeat;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.browser-chip input[type="checkbox"]:checked {
+  border-color: var(--cs-brand);
+  background-color: var(--cs-brand);
+  background-image: var(--cs-check);
+}
+
+.browser-chip input[type="checkbox"]:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--cs-brand-ring);
+}
+
+/* 浏览器复盘：表单行与按钮区之间用虚线分一下，别和进度搅在一起。 */
+.browser-window-row,
+.browser-learn-row {
+  margin-top: 4px;
+}
+
+.browser-actions {
+  padding-top: 12px;
+  border-top: 1px dashed var(--cs-border);
+}
+
+/* 进度区。进度条复用巡逻页的 .patrol-bar / .patrol-bar-fill，只调一下间距。 */
+.browser-review-progress {
+  margin-top: 14px;
+}
+
+.browser-progress-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 8px 0 0;
+}
+
+.browser-bar {
+  margin: 8px 0 6px;
+}
+
+.browser-progress-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px 16px;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.browser-stores {
+  margin-top: 10px;
+}
+
+/* 跑完后的结果摘要：和上面的门店表隔一条虚线。 */
+.browser-result {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--cs-border);
+}
+
+/* 口吻记忆：全局常用句是可点的复制 chip，长句截断放 title。 */
+.tone-phrases {
+  margin: 6px 0 4px;
+}
+
+.tone-chip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 按意图表里的常用句：一行放下三句，完整内容在 title。 */
+.tone-intent-phrases {
+  color: var(--cs-text-dim);
+  font-size: var(--cs-fs-sm);
+}
+
+/* 设置页学习卡里的两组新设置：与旧控件用虚线段分开，不再套一层卡片。 */
+.settings-group {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px dashed var(--cs-border);
+}
+
+.settings-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.settings-group-head h3 {
+  margin: 0;
+  font-size: var(--cs-fs-md);
+  font-weight: 650;
+  color: var(--cs-text);
+}
+
+
+/* ── 16. 分平台口吻记忆（v0.19.1，追加在最后，只新增选择器） ─────────────
+ * 复盘页「口吻记忆」的分平台表、周报里的按平台新增样本行、浏览器复盘的语料来源说明。
+ * 全部复用设计令牌与既有 .table/.badge/.chips，明暗两套共用同一份规则。 */
+
+/* 面板顶部的口径说明：与表格拉开一点，别贴着表头。 */
+.platform-memory-note,
+.browser-platform-training-hint {
+  margin: 8px 0 4px;
+}
+
+/* 周报里的「本次按平台新增口吻样本」：跟在 KPI 排下面，比正文弱一档。 */
+.report-style-changes {
+  margin: 10px 0 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 分平台表：平台列不换行，数字列等宽；窄屏继续沿用 .table-wrap 的横向滚动。 */
+.platform-memory-table th:first-child,
+.platform-memory-table td:first-child {
+  white-space: nowrap;
+}
+
+.platform-memory-table td {
+  font-variant-numeric: tabular-nums;
+}
+

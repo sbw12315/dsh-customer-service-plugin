@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { mergeLearningSettings, mergeSyncSettings } from '../lib/index.js';
+import { mergeLearningSettings, mergePatrolSettings, mergeSyncSettings } from '../lib/index.js';
 import {
   DEFAULT_SETTINGS,
   DEFAULT_SYNC_BASE_URL,
@@ -13,6 +13,7 @@ import {
   loadSettings,
   normalizeLearning,
   normalizeSettings,
+  normalizeStoreScopes,
   parseArgs,
   parseChannelEnabled,
   parseMailboxes,
@@ -456,5 +457,118 @@ test('换了域名：旧默认地址自动迁到新默认，用户自填地址�
     normalizeSettings({ sync: { baseUrl: 'https://ops.example.com' } }).sync.baseUrl,
     'https://ops.example.com',
   );
+});
+
+/* ── 渠道固定操作范围（v0.20.0，task-1） ─────────────────────────────────────
+ * settings.patrol.storeScope = { 渠道 id: [storeId 或店铺名, ...] }：让一个渠道固定只操作
+ * 指定店铺（现场需求：TikTok 只跑 Tiktok-FUSOU-客服主号 一家）。
+ * 「空」= 不限定（全部目标），与加这个能力之前完全一致 —— 所以规范化后**空的渠道键必须丢掉**，
+ * 否则设置文件里会留下一张「什么都没限定」的空表，让读文件的人以为它有含义。
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+test('normalizeStoreScopes：trim / 大小写不敏感去重 / 空表丢弃，坏输入一律退化不抛', () => {
+  // 坏输入一律退化成空表（= 不限定），绝不抛。
+  assert.deepEqual(normalizeStoreScopes(null), {});
+  assert.deepEqual(normalizeStoreScopes(undefined), {});
+  assert.deepEqual(normalizeStoreScopes('nope'), {});
+  assert.deepEqual(normalizeStoreScopes([['tiktok']]), {}, '数组不是映射');
+  assert.deepEqual(normalizeStoreScopes({ tiktok: '27636170844730' }), {}, '值必须是数组');
+  // trim + 丢空条目 + 去重；大小写不同的同一目标只留第一次出现的写法（店铺名要给人看）。
+  assert.deepEqual(normalizeStoreScopes({ ' tiktok ': [' 27636170844730 ', '', '   '] }), {
+    tiktok: ['27636170844730'],
+  });
+  assert.deepEqual(normalizeStoreScopes({ tiktok: ['Tiktok-FUSOU-客服主号', 'tiktok-fusou-客服主号'] }), {
+    tiktok: ['Tiktok-FUSOU-客服主号'],
+  });
+  // 空数组 = 不限定 = 没有这个渠道键：丢掉，不落盘空表。
+  assert.deepEqual(normalizeStoreScopes({ tiktok: [], amazon: ['a1'] }), { amazon: ['a1'] });
+  assert.deepEqual(normalizeStoreScopes({ tiktok: [' '] }), {});
+  // 手改 settings.json 时数字 id 会写成裸数字：收敛成字符串才能与 storeId 匹配。
+  assert.deepEqual(normalizeStoreScopes({ tiktok: [27636170844730] }), { tiktok: ['27636170844730'] });
+  // __proto__ 不能把结果对象的原型改掉。
+  const proto = normalizeStoreScopes(JSON.parse('{"__proto__":["x"]}'));
+  assert.deepEqual(proto, {});
+  assert.equal(Object.getPrototypeOf(proto), Object.prototype);
+});
+
+test('normalizeStoreScopes：渠道数与每渠道条目都有上限', () => {
+  const manyChannels = {};
+  for (let i = 0; i < 25; i += 1) manyChannels[`c${i}`] = [`t${i}`];
+  assert.equal(Object.keys(normalizeStoreScopes(manyChannels)).length, 20, '最多 20 个渠道');
+
+  const manyTargets = { tiktok: Array.from({ length: 300 }, (_, i) => `t${i}`) };
+  assert.equal(normalizeStoreScopes(manyTargets).tiktok.length, 200, '每渠道最多 200 项');
+});
+
+test('normalizeSettings：patrol.storeScope 缺省空表，坏数据不抛，既有字段行为不变', () => {
+  assert.deepEqual(DEFAULT_SETTINGS.patrol.storeScope, {});
+  assert.deepEqual(normalizeSettings({}).patrol.storeScope, {}, '没配过 = 不限定');
+  assert.deepEqual(normalizeSettings(null).patrol.storeScope, {});
+  // 合法值收敛后再落进设置；同一份 settings 里其它 patrol 字段照旧工作。
+  const normalized = normalizeSettings({
+    patrol: { storeScope: { ' tiktok ': [' 27636170844730 ', '27636170844730'] }, maxStores: 3 },
+  });
+  assert.deepEqual(normalized.patrol.storeScope, { tiktok: ['27636170844730'] });
+  assert.equal(normalized.patrol.maxStores, 3);
+  assert.equal(normalized.patrol.maxPerStore, DEFAULT_SETTINGS.patrol.maxPerStore);
+  // 坏数据（字符串 / 数组 / 值不是数组）→ 空表而不是抛异常。
+  assert.deepEqual(normalizeSettings({ patrol: { storeScope: 'nope' } }).patrol.storeScope, {});
+  assert.deepEqual(normalizeSettings({ patrol: ['x'] }).patrol.storeScope, {});
+  assert.deepEqual(normalizeSettings({ patrol: { storeScope: { tiktok: 'x' } } }).patrol.storeScope, {});
+});
+
+test('mergePatrolSettings：部分提交保留其他渠道范围与其它 patrol 字段', () => {
+  const current = {
+    maxStores: 5,
+    maxPerStore: 20,
+    closeAfter: true,
+    channels: ['amazon'],
+    writeMailDrafts: true,
+    storeScope: { tiktok: ['t1'], amazon: ['a1'] },
+  };
+  // 只提交 tiktok：amazon 的范围与 maxStores 全部保留（第三层映射不能整块替换）。
+  const merged = mergePatrolSettings(current, { storeScope: { tiktok: ['t2'] } });
+  assert.deepEqual(merged.storeScope, { tiktok: ['t2'], amazon: ['a1'] });
+  assert.equal(merged.maxStores, 5);
+  assert.equal(merged.maxPerStore, 20);
+  assert.deepEqual(merged.channels, ['amazon']);
+  // 不带 storeScope 的补丁：范围原样保留，只改提交的字段。
+  const partial = mergePatrolSettings(current, { maxStores: 9 });
+  assert.equal(partial.maxStores, 9);
+  assert.deepEqual(partial.storeScope, current.storeScope);
+  // 条目也走同一套规范化（trim / 大小写不敏感去重）。
+  assert.deepEqual(
+    mergePatrolSettings(current, { storeScope: { tiktok: [' t9 ', 'T9'] } }).storeScope.tiktok,
+    ['t9'],
+  );
+  // 不能就地改调用方传进来的对象（runtime.settings.patrol 被适配器与 CLI 客户端长期持有）。
+  assert.deepEqual(current.storeScope, { tiktok: ['t1'], amazon: ['a1'] });
+});
+
+test('mergePatrolSettings：[] 清除该渠道范围、其他渠道保留；坏输入不破坏现状', () => {
+  const current = { maxStores: 5, storeScope: { tiktok: ['t1'], amazon: ['a1'] } };
+  // [] = 清除该渠道，回到「全部目标」；只清 tiktok，amazon 必须留着。
+  assert.deepEqual(mergePatrolSettings(current, { storeScope: { tiktok: [] } }).storeScope, {
+    amazon: ['a1'],
+  });
+  // 两个渠道都清除后是一张空表（不留空数组键）。
+  assert.deepEqual(
+    mergePatrolSettings(current, { storeScope: { tiktok: [], amazon: [] } }).storeScope,
+    {},
+  );
+  // 坏输入当「没提交」：不能因为手滑传了字符串/ null 就把已经配好的范围清光。
+  assert.deepEqual(mergePatrolSettings(current, { storeScope: 'nope' }).storeScope, current.storeScope);
+  assert.deepEqual(mergePatrolSettings(current, { storeScope: { tiktok: null } }).storeScope, current.storeScope);
+  assert.deepEqual(mergePatrolSettings(current, null).storeScope, current.storeScope);
+  // 空渠道 id 与非数组值忽略。
+  assert.deepEqual(
+    mergePatrolSettings(current, { storeScope: { '  ': ['x'], tiktok: 'x' } }).storeScope,
+    current.storeScope,
+  );
+  // 从空设置开始合并也不抛。
+  assert.deepEqual(mergePatrolSettings(null, { storeScope: { tiktok: ['t1'] } }).storeScope, {
+    tiktok: ['t1'],
+  });
+  assert.deepEqual(mergePatrolSettings(null, null), { storeScope: {} });
 });
 

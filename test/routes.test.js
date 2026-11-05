@@ -1967,3 +1967,76 @@ test('TEMU 渠道：已启用 —— 两个 platformName 都认，校准位如�
     assert.equal(opened, true, '已启用的渠道要真的去开店铺');
   });
 });
+
+/* ── 渠道固定操作范围（v0.20.0，task-1） ─────────────────────────────────────
+ * 后端契约：/patrol.channels[*] 带 storeScope；/meta 报能力位；POST /settings 逐渠道并、
+ * [] 清除该渠道。范围真正生效（硬限制）在 test/patrol.test.js 里用 fakeAdapter 测。
+ * ─────────────────────────────────────────────────────────────────────────── */
+
+test('渠道固定操作范围：/patrol 每项带 storeScope，POST /settings 逐渠道并、[] 清除', async () => {
+  await withPlugin(async ({ call }) => {
+    // ① 出厂 = 空数组（不限定），每个渠道都要有这个字段（前端据此判断画不画区块）。
+    const before = await call('GET', '/patrol');
+    const channels = before.payload.data.channels;
+    assert.ok(channels.length > 0);
+    for (const channel of channels) {
+      assert.ok(Array.isArray(channel.storeScope), `渠道 ${channel.id} 缺少 storeScope 数组`);
+      assert.deepEqual(channel.storeScope, [], '没配过 = 空数组 = 全部目标');
+    }
+
+    // ② 保存 TikTok 的范围：接口回读与 /patrol 回显要一致。
+    const saved = await call('POST', '/settings', {
+      patrol: { storeScope: { tiktok: ['tt-27636170844730'] } },
+    });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(saved.payload.data.settings.patrol.storeScope, { tiktok: ['tt-27636170844730'] });
+    const after = await call('GET', '/patrol');
+    assert.deepEqual(after.payload.data.channels.find((c) => c.id === 'tiktok').storeScope, [
+      'tt-27636170844730',
+    ]);
+    // 别的渠道不受影响，仍然是空数组。
+    assert.deepEqual(after.payload.data.channels.find((c) => c.id === 'amazon').storeScope, []);
+
+    // ③ 只提交亚马逊：TikTok 那份必须保留（第三层映射不能整块替换）。
+    await call('POST', '/settings', { patrol: { storeScope: { amazon: ['az-1'] } } });
+    const both = await call('GET', '/settings');
+    assert.deepEqual(both.payload.data.settings.patrol.storeScope, {
+      tiktok: ['tt-27636170844730'],
+      amazon: ['az-1'],
+    });
+
+    // ④ 不带 storeScope 的 patrol 补丁：范围保留，只改提交的字段。
+    await call('POST', '/settings', { patrol: { maxPerStore: 3 } });
+    const partial = await call('GET', '/settings');
+    assert.equal(partial.payload.data.settings.patrol.maxPerStore, 3);
+    assert.deepEqual(partial.payload.data.settings.patrol.storeScope, {
+      tiktok: ['tt-27636170844730'],
+      amazon: ['az-1'],
+    });
+
+    // ⑤ [] = 清除该渠道范围，其他渠道保留；/patrol 也要立刻回显空数组
+    //    （mergeInPlace 不会删键，内存与文件必须对齐，否则「清除」要等重启才生效）。
+    await call('POST', '/settings', { patrol: { storeScope: { tiktok: [] } } });
+    const cleared = await call('GET', '/settings');
+    assert.deepEqual(cleared.payload.data.settings.patrol.storeScope, { amazon: ['az-1'] }, '只清掉 tiktok');
+    const patrolCleared = await call('GET', '/patrol');
+    assert.deepEqual(patrolCleared.payload.data.channels.find((c) => c.id === 'tiktok').storeScope, []);
+    assert.deepEqual(patrolCleared.payload.data.channels.find((c) => c.id === 'amazon').storeScope, [
+      'az-1',
+    ]);
+    // 落盘/内存里不残留空数组键（空表 = 不限定，不该以任何形式存在）。
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(cleared.payload.data.settings.patrol.storeScope, 'tiktok'),
+      false,
+    );
+
+    // ⑥ /meta 能力位：旧后端没有 channels[*].storeScope、也不认 POST patrol.storeScope，
+    //    前端据此在顶部提示重启 DSH，而不是画一个「保存了却不生效」的操作范围区块。
+    const meta = await call('GET', '/meta');
+    assert.ok(
+      meta.payload.data.capabilities.includes('patrol.storeScope'),
+      '能力位必须叫 patrol.storeScope',
+    );
+  });
+});
+

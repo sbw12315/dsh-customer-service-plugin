@@ -173,6 +173,16 @@ const state = {
   autoDrafts: null,
   /** 「只巡检这几家店」那个可折叠选择器的展开状态（渠道 id → 是否展开）。 */
   autoOpenStores: {},
+  // 「固定操作范围」的本地草稿：与 autoDrafts 完全同一套理由 —— 外壳每 60 秒重画这一页，
+  // 若每次都拿服务端快照覆盖，人正在勾、还没点保存的内容就会被冲掉。
+  // 按渠道 id 分槽：{ [channelId]: { ids, missing } }。
+  //   ids     —— 这次扫到、且被勾中的目标（保存时提交的 storeId）
+  //   missing —— 已保存、但这次没扫到的范围项（原样带回，不能因为「这次没看见」就悄悄删掉）
+  scopeDrafts: null,
+  /** 「操作范围」那个可折叠区块的展开状态（渠道 id → 是否展开），同 autoOpenStores。 */
+  scopeOpen: {},
+  /** 正在保存「操作范围」的渠道 id —— 请求在途时按钮要禁用，不然人会连点。 */
+  scopeBusy: null,
   scanning: false,
   /** 正在切换启用状态的那个渠道 id —— 请求在途时开关要禁用，不然人会连点。 */
   channelBusy: null,
@@ -255,6 +265,20 @@ async function loadMeta() {
   state.meta = await get('/meta');
   state.options = { ...state.options, ...(state.meta.patrol?.defaults ?? {}) };
   return state.meta;
+}
+
+/**
+ * /meta 里有没有声明某个能力位。
+ *
+ * 前端资源每次请求现读、后端模块被 Node 按路径缓存，所以「页面是新的、接口还是旧的」是常态；
+ * 新功能一律先用能力位探一下：旧后端上宁可整块不画，也不画一个点了静默无效的区块
+ * （顶部的能力提示由 main.js 统一负责）。
+ * @param {string} name - 能力位名称。
+ * @returns {boolean} 有则 true。
+ */
+function hasCapability(name) {
+  const list = state.meta?.capabilities;
+  return Array.isArray(list) && list.includes(name);
 }
 
 /** 拉巡逻状态。 */
@@ -711,6 +735,240 @@ function autoPlanSection(channel, auto) {
   return section;
 }
 
+/* ── 固定操作范围（v0.20） ──────────────────────────────────────────────── */
+
+/**
+ * 规范化一份「操作范围」：只留非空字符串并 trim。
+ *
+ * 坏输入（旧数据、手改过的 settings.json）一律当空处理 = 不限定 —— 宁可「全部都要」，
+ * 也不能因为一个格式错的条目让整块界面炸掉。
+ * @param {unknown} scope - settings.patrol.storeScope[渠道 id]。
+ * @returns {string[]} 规范化后的范围项（保留原写法）。
+ */
+function normalizeScope(scope) {
+  return Array.isArray(scope)
+    ? scope.filter((entry) => typeof entry === 'string' && entry.trim()).map((entry) => entry.trim())
+    : [];
+}
+
+/**
+ * 范围项的匹配键：统一小写。
+ *
+ * 契约里匹配用 storeId 或 storeName，且大小写不敏感（与 lib/patrol.js 里既有的 sourceIds
+ * 过滤口径一致）；这里只拿它做比较，回传时仍用原写法。
+ * @param {unknown} scope - 范围值。
+ * @returns {string[]} 小写匹配键。
+ */
+function scopeKeys(scope) {
+  return normalizeScope(scope).map((entry) => entry.toLowerCase());
+}
+
+/**
+ * 一个扫描目标在不在给定的范围键里。
+ * @param {string[]} keys - scopeKeys() 的结果。
+ * @param {object} source - 扫描到的目标（含 storeId / storeName）。
+ * @returns {boolean} 空范围（= 不限定）恒为 true。
+ */
+function matchesScope(keys, source) {
+  if (keys.length === 0) return true;
+  const candidates = [source?.storeId, source?.storeName]
+    .filter((value) => typeof value === 'string' && value.trim())
+    .map((value) => value.trim().toLowerCase());
+  return candidates.some((key) => keys.includes(key));
+}
+
+/**
+ * 这个渠道**实际会被巡逻**的目标 —— 已应用「固定操作范围」之后的那份。
+ *
+ * 一键巡逻按钮上的目标数要与真正会跑的一致：范围外的店既不会被打开、也不会生成草稿，
+ * 把它们算进「N 个目标」会让人以为这一趟要跑全量（现场例：TikTok 6 家店只固定 1 家）。
+ * @param {object} channel - 渠道（含 id / storeScope）。
+ * @returns {object[]} 目标清单。
+ */
+function patrolTargets(channel) {
+  const items = state.patrol?.sources?.[channel.id]?.items ?? [];
+  const keys = scopeKeys(channel.storeScope);
+  return keys.length > 0 ? items.filter((source) => matchesScope(keys, source)) : items;
+}
+
+/**
+ * 把一份服务端范围映射成本地草稿。
+ *
+ * 勾选状态与提交值一律用 storeId（稳定，与扫描结果同一套 id）；范围里只写了店名的旧配置
+ * 在这里换算成 storeId。这次没扫到的项进 missing，保存时**原样带回** —— 不能因为
+ * 「这次没看见」就把人之前设好的范围悄悄删掉。
+ * @param {unknown} scope - 服务端范围（storeId 或 storeName）。
+ * @param {object[]} items - 这个渠道这次扫到的目标。
+ * @returns {{ids: string[], missing: string[]}} 草稿。
+ */
+function draftFromScope(scope, items) {
+  const draft = { ids: [], missing: [] };
+  for (const entry of normalizeScope(scope)) {
+    const key = entry.toLowerCase();
+    const hit = items.find((source) => [source?.storeId, source?.storeName]
+      .some((value) => typeof value === 'string' && value.trim().toLowerCase() === key));
+    if (hit) {
+      const value = hit.storeId || hit.storeName;
+      if (value && !draft.ids.includes(value)) draft.ids.push(value);
+    } else if (!draft.missing.includes(entry)) {
+      draft.missing.push(entry);
+    }
+  }
+  return draft;
+}
+
+/**
+ * 取（必要时初始化）某个渠道「操作范围」的本地草稿。
+ *
+ * 初始化只做一次：外壳每 60 秒重画一次这一页，若每次都从 /patrol 重新灌一遍，
+ * 人正在勾、还没点保存的内容就会被冲掉（与 autoDrafts 完全同一套理由）。
+ * @param {object} channel - 渠道。
+ * @param {object[]} items - 该渠道这次扫到的目标。
+ * @returns {{ids: string[], missing: string[]}} 草稿。
+ */
+function ensureScopeDraft(channel, items) {
+  if (state.scopeDrafts === null) state.scopeDrafts = {};
+  if (!state.scopeDrafts[channel.id]) {
+    state.scopeDrafts[channel.id] = draftFromScope(channel.storeScope, items);
+  }
+  return state.scopeDrafts[channel.id];
+}
+
+/**
+ * 保存某个渠道的固定操作范围（或清除它 = 恢复全部）。
+ *
+ * 请求体只带**这一个**渠道的键：契约 1.4 说得很清楚，只改出现的渠道键、其他渠道的范围保留，
+ * 所以这里绝不能把整份 patrol.storeScope 都提交 —— 别的渠道此刻可能正被别处改。
+ * @param {object} channel - 渠道。
+ * @param {boolean} [clear] - true = 提交空数组（清除范围，改为全部）。
+ * @returns {Promise<void>} 完成。
+ */
+async function saveStoreScope(channel, clear = false) {
+  if (state.scopeBusy) return;
+  const items = state.patrol?.sources?.[channel.id]?.items ?? [];
+  const draft = ensureScopeDraft(channel, items);
+  // 一个都不勾 = 全部（与界面上的说明一致）：清空后点保存，等价于点「清除」。
+  const ids = clear ? [] : [...draft.ids, ...draft.missing];
+  state.scopeBusy = channel.id;
+  renderSources();
+  try {
+    const saved = await post('/settings', { patrol: { storeScope: { [channel.id]: ids } } });
+    // 以服务端返回的为准：它会 trim / 去重 / 丢掉空项，只按本地提交值回填，界面与落盘会对不上。
+    const applied = saved?.settings?.patrol?.storeScope?.[channel.id];
+    const appliedScope = normalizeScope(Array.isArray(applied) ? applied : ids);
+    state.scopeDrafts[channel.id] = draftFromScope(appliedScope, items);
+    // 范围变了，手动巡逻的勾选也回到「范围内默认全勾」：否则界面上还勾着刚被排除的店，
+    // 点「重新扫描」时传出去的仍是旧选择，看起来就像新范围没生效。
+    const selected = new Set(state.selectedStores ?? []);
+    for (const source of items) {
+      if (matchesScope(scopeKeys(appliedScope), source)) selected.add(source.storeId);
+      else selected.delete(source.storeId);
+    }
+    state.selectedStores = selected;
+    toast(
+      appliedScope.length === 0
+        ? `${channel.label}：已清除操作范围，恢复为操作全部目标`
+        : `${channel.label}：操作范围已保存，固定只操作 ${appliedScope.length} 家`,
+    );
+    await refreshPatrol();
+  } catch (cause) {
+    // 失败只 toast，不白屏：正在勾的内容还在 state.scopeDrafts 里，重画后不会丢。
+    toast(`保存${channel.label}的操作范围失败：${cause.message}`, 'error');
+  } finally {
+    state.scopeBusy = null;
+    renderSources();
+  }
+}
+
+/**
+ * 渠道块里的「操作范围」：固定这个渠道只操作哪几家店。
+ *
+ * 画在手动勾选格**上面**：它决定了勾选格能勾到哪些店；也正是这行摘要解释了
+ * 「另外那几家为什么不在列表里」。默认收起（与定时巡检的店铺选择器一致）：
+ * 多数渠道不需要设范围，展开着只是占地方。
+ * @param {object} channel - 渠道。
+ * @param {object[]} items - 该渠道扫到的目标。
+ * @returns {HTMLElement} 节点。
+ */
+function scopeSection(channel, items) {
+  const draft = ensureScopeDraft(channel, items);
+  const savedCount = normalizeScope(channel.storeScope).length;
+  const busy = state.scopeBusy === channel.id;
+  const details = node('details', {
+    class: 'auto-stores',
+    open: state.scopeOpen[channel.id] === true,
+  });
+  // 展开状态放内存：外壳会重画这一块，不记的话正看着它就自己收起来了（同 autoStorePicker）。
+  details.addEventListener('toggle', () => {
+    state.scopeOpen[channel.id] = details.open;
+  });
+  details.appendChild(
+    node('summary', {
+      text: savedCount === 0
+        ? `操作范围：全部 ${items.length} 家`
+        : `操作范围：固定只操作 ${savedCount} 家（共 ${items.length} 家）`,
+    }),
+  );
+  details.appendChild(
+    node('div', {
+      class: 'field-hint',
+      text: '一个都不勾 = 全部（与手动巡逻/定时巡检口径一致）。固定后，本渠道的巡逻只会跑这些店铺。',
+    }),
+  );
+
+  if (items.length === 0) {
+    details.appendChild(
+      node('div', { class: 'muted', text: '还没扫到这个渠道的目标：先点一次「仅刷新列表」。' }),
+    );
+  } else {
+    details.appendChild(
+      node('div', { class: 'auto-store-grid' }, items.map((source) => {
+        const value = source.storeId || source.storeName;
+        return node('label', { class: 'field field-check' }, [
+          node('input', {
+            type: 'checkbox',
+            checked: draft.ids.includes(value),
+            onchange: (event) => {
+              const index = draft.ids.indexOf(value);
+              if (event.target.checked && index < 0) draft.ids.push(value);
+              if (!event.target.checked && index >= 0) draft.ids.splice(index, 1);
+            },
+          }),
+          node('span', { class: 'field-label', text: source.storeName || source.storeId }),
+        ]);
+      })),
+    );
+  }
+
+  // 已保存、但这次没扫到的目标（扫描失败 / 店铺暂时被移除）：只报个数，保存时原样带上。
+  if (draft.missing.length > 0) {
+    details.appendChild(
+      node('div', { class: 'muted', text: `另有 ${draft.missing.length} 个已保存但这次没扫到，会原样保留。` }),
+    );
+  }
+
+  details.appendChild(
+    node('div', { class: 'actions' }, [
+      node('button', {
+        type: 'button',
+        class: `btn btn-primary${busy ? ' is-busy' : ''}`,
+        text: busy ? '保存中…' : '保存',
+        disabled: busy,
+        onclick: () => saveStoreScope(channel).catch((cause) => toast(cause.message, 'error')),
+      }),
+      node('button', {
+        type: 'button',
+        class: 'btn btn-ghost',
+        text: '清除（改为全部）',
+        title: savedCount === 0 ? '当前就是全部，没有可清除的范围' : '清空这个渠道的操作范围，恢复为操作全部目标',
+        disabled: busy || savedCount === 0,
+        onclick: () => saveStoreScope(channel, true).catch((cause) => toast(cause.message, 'error')),
+      }),
+    ]),
+  );
+  return details;
+}
+
 /** 大按钮区。 */
 function renderOneClick() {
   const container = document.getElementById('patrol-action');
@@ -718,11 +976,11 @@ function renderOneClick() {
   clear(container);
   const running = Boolean(state.patrol?.running);
   const run = state.patrol?.run;
-  const scans = state.patrol?.sources ?? {};
-  const total = Object.values(scans).reduce((sum, scan) => sum + (scan.items?.length ?? 0), 0);
+  // 目标数按「应用固定操作范围之后」算：范围外的店不会跑，算进去会虚高。
+  const total = visibleChannels().reduce((sum, channel) => sum + patrolTargets(channel).length, 0);
   // 被收起的渠道不进这行摘要：它们的目标数本来就是 0，列出来只会让人以为「TEMU 没扫到」。
   const breakdown = visibleChannels()
-    .map((channel) => channel.label + ' ' + (scans[channel.id]?.items?.length ?? 0))
+    .map((channel) => channel.label + ' ' + patrolTargets(channel).length)
     .join(' · ');
 
   container.appendChild(
@@ -796,8 +1054,14 @@ async function runScan(channelId) {
       for (const source of scan.items ?? []) known.add(source.storeId);
     }
     const next = new Set([...(state.selectedStores ?? [])].filter((id) => known.has(id)));
-    for (const scan of Object.values(result)) {
-      for (const source of scan.added ?? []) next.add(source.storeId);
+    for (const [channelId, scan] of Object.entries(result)) {
+      const channel = state.patrol.channels?.find((entry) => entry.id === channelId) ?? null;
+      const allowedKeys = scopeKeys(channel?.storeScope);
+      for (const source of scan.added ?? []) {
+        // 固定操作范围外的新店不默认勾上：它不会被巡逻，勾着只会让人以为这一趟会跑到它。
+        if (!matchesScope(allowedKeys, source)) continue;
+        next.add(source.storeId);
+      }
     }
     state.selectedStores = next;
 
@@ -959,9 +1223,15 @@ function isLoginChannel(channelId) {
   return (state.patrol?.loginChannels ?? []).includes(channelId);
 }
 
-/** 一个渠道里有几家店还没登录（含等待中与等超时 —— 那两种都还得人再动一次手）。 */
-function pendingLoginCount(channelId) {
-  return (state.patrol?.sources?.[channelId]?.items ?? [])
+/**
+ * 一个渠道里有几家店还没登录（含等待中与等超时 —— 那两种都还得人再动一次手）。
+ * @param {string} channelId - 渠道 id。
+ * @param {object[]} [items] - 要统计的目标；省略 = 该渠道扫描到的全部目标。
+ *   巡逻页传的是「操作范围内」那一份：范围外的店根本不会被巡逻，算进「未登录」只会催人去登用不上的店。
+ * @returns {number} 家数。
+ */
+function pendingLoginCount(channelId, items = null) {
+  return (items ?? (state.patrol?.sources?.[channelId]?.items ?? []))
     .filter((source) => LOGIN_NOT_READY.includes(loginView(source.storeId).state)).length;
 }
 
@@ -1326,6 +1596,9 @@ function renderSources() {
       if (channel.enabled === false) continue;
       for (const source of scans[channel.id]?.items ?? []) {
         if (channel.id === 'lark-mail' && source.isShared === false) continue;
+        // 固定操作范围非空时，默认勾选只勾范围内扫到的店：范围外的店会被巡逻引擎硬性过滤，
+        // 默认勾上只会让人以为「这一趟要跑 N 家」，实际只跑其中几家。
+        if (!matchesScope(scopeKeys(channel.storeScope), source)) continue;
         defaults.add(source.storeId);
       }
     }
@@ -1399,12 +1672,19 @@ function renderSources() {
     const busy = Boolean(state.patrol?.running);
     const block = node('div', { class: 'source-block' });
     const collapsed = isCollapsed(channel.id);
+    // 固定操作范围（v0.20）：能力位缺失 = 旧后端，整块不画（顶部 main.js 的能力提示会说明原因）。
+    const canScope = hasCapability('patrol.storeScope');
+    const allowedKeys = scopeKeys(channel.storeScope);
+    // 手动勾选格、登录汇总都只算范围内的店：范围外的店不会被巡逻（引擎硬性过滤），
+    // 画出来/报出来只会让人以为这一趟会跑到它们。
+    const scopeList = list.filter((source) => matchesScope(allowedKeys, source));
+    const outOfScope = list.length - scopeList.length;
     // 有登录概念的渠道（现在是 TikTok）：每店多一个状态点和一个「登录」。
     const canLogin = isLoginChannel(channel.id);
-    const needLogin = canLogin ? pendingLoginCount(channel.id) : 0;
-    // 这个渠道**一家可用的店都没有**（全没登录）：巡逻跑下去只会得到一片「已跳过」。
+    const needLogin = canLogin ? pendingLoginCount(channel.id, scopeList) : 0;
+    // 这个渠道**范围内一家可用的店都没有**（全没登录）：巡逻跑下去只会得到一片「已跳过」。
     // 注意是「全都不能跑」才这么说，只要还有一家能跑就不该拦着人。
-    const allNeedLogin = canLogin && list.length > 0 && needLogin === list.length;
+    const allNeedLogin = canLogin && scopeList.length > 0 && needLogin === scopeList.length;
 
     block.appendChild(
       node('div', { class: 'sub-head' }, [
@@ -1421,9 +1701,11 @@ function renderSources() {
           }),
           node('h3', {
             // 两种「没在跑」分开写：渠道被停用 / CLI 总开关关着，要人做的事不一样。
+            // 有固定操作范围时标题写「范围内/扫描到」两个数：只写总数会让人以为这一趟要跑全部，
+            // 只写范围数又看不出这个渠道一共扫到几家。
             text: off
               ? `${channel.label}（${switchOn ? '未启用' : '已停用'}）`
-              : `${channel.label}（${list.length}）${channel.autoLogin ? ' · 自动登录' : ''}`,
+              : `${channel.label}（${allowedKeys.length > 0 ? `${scopeList.length}/${list.length}` : list.length}）${channel.autoLogin ? ' · 自动登录' : ''}`,
           }),
           // 汇总只在这个渠道真有登录问题时才占位：全登好了就不必反复声明「0 家未登录」。
           needLogin > 0 ? badge(`${needLogin} 家未登录`, 'warn') : null,
@@ -1457,7 +1739,7 @@ function renderSources() {
             : null,
           node('span', { class: 'muted', text: scan.checkedAt ? `上次扫描 ${dateTime(scan.checkedAt)}` : '尚未扫描' }),
           // 批量入口。**串行**是硬要求：紫鸟开的是本机浏览器窗口，并发开会互相抢焦点。
-          canLogin && list.length > 0
+          canLogin && scopeList.length > 0
             ? node('button', {
                 type: 'button',
                 class: 'btn',
@@ -1465,7 +1747,7 @@ function renderSources() {
                 title: '逐个打开未登录店铺的登录页（一次一家，会互相抢焦点，所以不并发）；'
                   + '每开一家就停下来等你完成验证 —— 插件不代填账号、密码或验证码',
                 disabled: busy || off || needLogin === 0,
-                onclick: () => loginAllPending(channel, list).catch((cause) => toast(cause.message, 'error')),
+                onclick: () => loginAllPending(channel, scopeList).catch((cause) => toast(cause.message, 'error')),
               })
             : null,
           // 便宜的那个：紫鸟里新增/删了店铺时用它，只拉列表、不开浏览器、不生成草稿。
@@ -1515,6 +1797,9 @@ function renderSources() {
       );
     }
 
+    // 「操作范围」决定这一块手动勾选格能勾到哪些店，所以画在勾选格**上面**（默认收起，只占一行）。
+    if (canScope) body.push(scopeSection(channel, list));
+
     if (list.length === 0) {
       body.push(
         node('div', {
@@ -1536,25 +1821,39 @@ function renderSources() {
       );
     } else {
       const run = state.patrol?.run;
-      body.push(
-        node('div', { class: 'store-grid' }, list.map((source) => {
-          const box = node('input', {
-            type: 'checkbox',
-            name: 'patrol-source',
-            value: source.storeId,
-            checked: state.selectedStores.has(source.storeId),
-            onchange: (event) => {
-              if (event.target.checked) state.selectedStores.add(source.storeId);
-              else state.selectedStores.delete(source.storeId);
-            },
-          });
-          const result = run?.sources?.find(
-            (entry) => entry.storeId === source.storeId && entry.channel === channel.id,
-          );
-          const isNew = (scan.added ?? []).some((entry) => entry.storeId === source.storeId);
-          return storeChip(channel, source, { box, isNew, result });
-        })),
-      );
+      // 范围非空时勾选格只画范围内的店：范围外的店勾了也不会被巡逻（引擎硬性过滤），
+      // 画出来只会让人以为「这一趟能带上它」。范围外有几家单独报一行，并指路「操作范围」。
+      if (scopeList.length > 0) {
+        body.push(
+          node('div', { class: 'store-grid' }, scopeList.map((source) => {
+            const box = node('input', {
+              type: 'checkbox',
+              name: 'patrol-source',
+              value: source.storeId,
+              checked: state.selectedStores.has(source.storeId),
+              onchange: (event) => {
+                if (event.target.checked) state.selectedStores.add(source.storeId);
+                else state.selectedStores.delete(source.storeId);
+              },
+            });
+            const result = run?.sources?.find(
+              (entry) => entry.storeId === source.storeId && entry.channel === channel.id,
+            );
+            const isNew = (scan.added ?? []).some((entry) => entry.storeId === source.storeId);
+            return storeChip(channel, source, { box, isNew, result });
+          })),
+        );
+      }
+      if (outOfScope > 0) {
+        body.push(
+          node('div', {
+            class: 'muted',
+            text: scopeList.length === 0
+              ? `扫描到的 ${outOfScope} 家店都不在操作范围内，手动巡逻不会跑任何目标（可在「操作范围」里改）。`
+              : `另有 ${outOfScope} 家不在操作范围内，不会巡逻（可在「操作范围」里改）。`,
+          }),
+        );
+      }
     }
     // 定时巡检画在**这个平台块里面**：时刻表与巡检店铺都是这个平台自己的，
     // 放进同一块才不会「上面设亚马逊、下面设沃尔玛」看串行。
