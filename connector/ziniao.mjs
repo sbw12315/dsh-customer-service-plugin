@@ -16,7 +16,7 @@
 import {spawn} from 'node:child_process';
 import {existsSync} from 'node:fs';
 import {createHash,randomUUID} from 'node:crypto';
-import {createAmazonAdapter,caseIdFromUrl,normalizeReviewBody,parseMessageDate} from '../lib/platforms/amazon.js';
+import {createAmazonAdapter,caseIdFromUrl,normalizeReviewBody,parseMessageDate,INBOX_URL} from '../lib/platforms/amazon.js';
 import {lastJsonObject} from '../lib/proc.js';
 
 const DEFAULT_POLL_MS=5000;
@@ -172,14 +172,20 @@ const navigateRetryable=/Bridge 返回超时|NAVIGATION_NETWORK_ERROR|ERR_ABORTE
  * the SPA has in fact reached the inbox. In that case wait for the calibrated
  * list script to succeed instead of failing the whole store sync.
  */
-export async function ensureInbox(adapter,store,{logger=console,sleepMs=5000,attempts=10}={}){
+export async function ensureInbox(adapter,store,{logger=console,sleepMs=5000,attempts=10,goInbox}={}){
  // A previous read may have left the inbox list visible; reuse it instead of
  // spending another minute on a navigation that is known to time out.
  try{const current=await adapter.listConversations(store);if(current?.items?.length)return true}catch{}
- try{await adapter.prepare(store);return true}catch(error){
-  const message=String(error?.message||error);
-  if(!navigateRetryable.test(message))throw error;
-  logger.warn?.('收件箱导航未正常返回，改以页面可读取为准：'+message.slice(0,180));
+ if(typeof goInbox==='function'){
+  // The calibrated page-visit waits for networkidle and may never return on
+  // this SPA. A same-tab location assignment reaches the inbox and returns.
+  try{await goInbox(store)}catch(error){logger.warn?.('打开收件箱失败：'+String(error?.message||error).slice(0,180))}
+ }else{
+  try{await adapter.prepare(store);return true}catch(error){
+   const message=String(error?.message||error);
+   if(!navigateRetryable.test(message))throw error;
+   logger.warn?.('收件箱导航未正常返回，改以页面可读取为准：'+message.slice(0,180));
+  }
  }
  let lastError=null;
  for(let attempt=1;attempt<=attempts;attempt++){
@@ -205,7 +211,7 @@ export async function stabilizeInboxList(adapter,store,initial,{delayMs=1500,rou
  return list;
 }
 const itemKey=item=>item?.orderId?`o:${item.orderId}|${item.buyer||''}`:`b:${item?.buyer||''}|s:${item?.subject||''}`;
-export async function syncStore({adapter,store,source,mode,rangeDays,config,trigger,goBack}){
+export async function syncStore({adapter,store,source,mode,rangeDays,config,trigger,goBack,goInbox}){
  const started_at=new Date().toISOString();let targets=[],truncated=false;
  const threads=[];let unparsed=0;const errors=[];
  const readOne=async item=>{
@@ -222,7 +228,7 @@ export async function syncStore({adapter,store,source,mode,rangeDays,config,trig
   targets=list.items||[];truncated=list.truncated===true;
   for(const item of targets)await readOne(item);
  }else{
-  await ensureInbox(adapter,store);
+  await ensureInbox(adapter,store,{goInbox});
   let list=await stabilizeInboxList(adapter,store,await adapter.listConversations(store));
   // Indices refer to the current DOM. Amazon may re-render or remove rows
   // after a conversation is opened, so remember the initial rows by content
@@ -286,10 +292,11 @@ export async function startConnector({config}={}){
    if(!store)throw new Error('紫鸟账号下找不到店铺 '+source.external_key);
    if(command.command_type==='sync'||command.command_type==='sync_history'){
     const mode=command.command_type==='sync_history'?'history':'new';
-    const summary=await syncStore({adapter,store,source,mode,rangeDays:payload.range_days,config,trigger:mode==='history'?'history':'manual',goBack:async target=>{
-     const result=await ziniao.call(['page','exec','--store-id',target.storeId,'--script','history.back()'],{timeoutMs:15000});
+    const goInbox=async target=>{
+     const result=await ziniao.call(['page','exec','--store-id',target.storeId,'--script',`location.href=${JSON.stringify(INBOX_URL)}`],{timeoutMs:20000});
      if(!result.ok)throw new Error(result.error?.message||'返回会话列表失败');
-    }});
+    };
+    const summary=await syncStore({adapter,store,source,mode,rangeDays:payload.range_days,config,trigger:mode==='history'?'history':'manual',goBack:goInbox,goInbox});
     await platformFetch(config,'/api/internal/amazon/commands/'+command.command_id+'/result',{method:'POST',body:JSON.stringify({status:'done',result:{threads:summary.threads,messages:summary.messages,unparsed:summary.unparsed,truncated:summary.truncated}})});
     console.log(`同步完成：${summary.scanned} 个会话，${summary.threads} 个有效，${summary.messages} 条消息，未识别 ${summary.unparsed}${summary.truncated?'（有截断）':''}`);
    }else if(command.command_type==='fill_reply'){
