@@ -184,9 +184,25 @@ export async function ensureInbox(adapter,store,{logger=console,sleepMs=5000,att
  let lastError=null;
  for(let attempt=1;attempt<=attempts;attempt++){
   await new Promise(resolve=>setTimeout(resolve,sleepMs));
-  try{const list=await adapter.listConversations(store);if(list&&Array.isArray(list.items))return true}catch(error){lastError=error}
+  try{const list=await adapter.listConversations(store);if(list&&Array.isArray(list.items)&&list.items.length>0)return true}catch(error){lastError=error}
  }
+ // An inbox can legitimately be empty; the list container proves navigation
+ // succeeded even when there is no conversation row to return.
+ try{if(await adapter.waitForInbox(store))return true}catch(error){lastError=error||lastError}
  throw lastError||new Error('收件箱未在等待时间内就绪');
+}
+/** Wait until the progressively rendered inbox list stops growing. */
+export async function stabilizeInboxList(adapter,store,initial,{delayMs=1500,rounds=8}={}){
+ let list=initial;
+ for(let round=0;round<rounds;round++){
+  await new Promise(resolve=>setTimeout(resolve,delayMs));
+  let next;
+  try{next=await adapter.listConversations(store)}catch{continue}
+  if(!next||!Array.isArray(next.items))continue;
+  if(next.items.length===list.items.length)return next;
+  list=next;
+ }
+ return list;
 }
 const itemKey=item=>item?.orderId?`o:${item.orderId}|${item.buyer||''}`:`b:${item?.buyer||''}|s:${item?.subject||''}`;
 export async function syncStore({adapter,store,source,mode,rangeDays,config,trigger,goBack}){
@@ -207,7 +223,7 @@ export async function syncStore({adapter,store,source,mode,rangeDays,config,trig
   for(const item of targets)await readOne(item);
  }else{
   await ensureInbox(adapter,store);
-  let list=await adapter.listConversations(store);
+  let list=await stabilizeInboxList(adapter,store,await adapter.listConversations(store));
   // Indices refer to the current DOM. Amazon may re-render or remove rows
   // after a conversation is opened, so remember the initial rows by content
   // and re-read the list after each conversation instead of trusting indices.
@@ -220,16 +236,21 @@ export async function syncStore({adapter,store,source,mode,rangeDays,config,trig
    await readOne(item);
    if(seen.size>=wanted.size)break;
    let refreshed=null;
-   try{const probe=await adapter.listConversations(store);if(probe?.items?.length)refreshed=probe}catch{}
+   try{const probe=await adapter.listConversations(store);if(probe?.items?.length)refreshed=await stabilizeInboxList(adapter,store,probe)}catch{}
    if(!refreshed){
     if(typeof goBack==='function'){try{await goBack(store)}catch(error){errors.push('返回列表失败：'+String(error?.message||error).slice(0,120))}}
     for(let attempt=1;attempt<=12&&!refreshed;attempt++){
      await new Promise(resolve=>setTimeout(resolve,1000));
-     try{const probe=await adapter.listConversations(store);if(probe?.items?.length)refreshed=probe}catch{}
+     try{const probe=await adapter.listConversations(store);if(probe?.items?.length)refreshed=await stabilizeInboxList(adapter,store,probe)}catch{}
     }
    }
    if(!refreshed)break;
    list=refreshed;
+  }
+  // Leave the store browser on the inbox for the next sync instead of on the
+  // last opened conversation.
+  if(targets.length&&typeof goBack==='function'){
+   try{const probe=await adapter.listConversations(store);if(!probe?.items?.length)await goBack(store)}catch{}
   }
  }
  if(config.closeAfterSync){try{await adapter.closeStore(store)}catch{}}

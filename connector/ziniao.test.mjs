@@ -101,7 +101,7 @@ test('syncStore follows rows whose list index changes and returns from a thread 
   };
   const config={platform:'http://127.0.0.1:'+server.address().port,token:'fixture-token',maxPerStore:50,maxHistory:50,closeAfterSync:false};
   const summary=await syncStore({adapter,store,source:{store_id:'amz_uk'},mode:'new',rangeDays:7,config,trigger:'manual',goBack:async()=>{backCalls+=1;inThread=false;}});
-  assert.equal(backCalls,1);
+  assert.equal(backCalls,2);assert.equal(inThread,false);
   assert.equal(summary.scanned,2);assert.equal(summary.threads,2);assert.equal(summary.unparsed,0);
   assert.deepEqual(received.threads.map(entry=>entry.external_thread_id).sort(),['case-a','case-b']);
  }finally{await new Promise(resolve=>server.close(resolve))}
