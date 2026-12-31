@@ -15,6 +15,7 @@
   },
   "files": [
     "lib",
+    "connector",
     "assets",
     "scripts",
     "cordis.patch.yml",
