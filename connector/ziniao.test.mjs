@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import {buildZiniaoThread,ensureInbox,filterByAllowList,parseAllowStoreIds,shaId,syncStore,connectorConfig} from './ziniao.mjs';
+import {buildZiniaoThread,ensureInbox,filterByAllowList,parseAllowStoreIds,shaId,syncStore,connectorConfig,withinAttachmentRetention} from './ziniao.mjs';
 
 const store={storeId:'27630232762680',storeName:'Amazon-Cozynome-管理员'};
 const item={buyer:'Ara',subject:'Order inquiry from Amazon customer Ara',orderId:'112-5359557-5445037',caseId:'case-abc',index:0};
@@ -64,6 +64,8 @@ test('syncStore pushes a current-inbox snapshot with run stats',async()=>{
   assert.equal(received.body.run.source_kind,'ziniao');assert.equal(received.body.run.store_id,'amz_uk');
   assert.equal(received.body.threads[0].external_thread_id,'case-abc');
   assert.equal(received.body.threads[0].buyer_alias,'');
+  assert.deepEqual(received.body.active_threads,['case-abc']);
+  assert.deepEqual(summary.activeThreads,['case-abc']);
  }finally{await new Promise(resolve=>server.close(resolve))}
 });
 
@@ -109,6 +111,7 @@ test('syncStore follows rows whose list index changes and returns from a thread 
 
 test('attachment-only buyer messages keep the image and upload it before ingest',async()=>{
  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2c1sAAAAASUVORK5CYII=','base64');
+ const recentIso=new Date(Date.now()-3600000).toISOString();
  let uploaded=null,received=null;
  const server=http.createServer(async(req,res)=>{
   const chunks=[];for await(const chunk of req)chunks.push(chunk);const raw=Buffer.concat(chunks);
@@ -119,18 +122,25 @@ test('attachment-only buyer messages keep the image and upload it before ingest'
  try{
   const adapter={
    prepare:async()=>{},listConversations:async()=>({items:[{...item,index:0}]}),
-   readConversation:async()=>({url:'https://sellercentral.amazon.com/messaging/inbox-v3?cc=case-image&fi=responseNeeded',buyer:'Ara',orderId:'112-5359557-5445037',topic:'Photo',messages:[{dir:'in',dateRaw:'2026年12月31日 下午6:33',body:'',hasAttachment:true,attachments:[{name:'photo.jpg',path:'/messaging/api/global/cases/case-image/messages/m1/attachments/1'}]}]}),
+   readConversation:async()=>({url:'https://sellercentral.amazon.com/messaging/inbox-v3?cc=case-image&fi=responseNeeded',buyer:'Ara',orderId:'112-5359557-5445037',topic:'Photo',messages:[{dir:'in',dateRaw:recentIso,body:'',hasAttachment:true,attachments:[{name:'photo.jpg',path:'/messaging/api/global/cases/case-image/messages/m1/attachments/1'}]}]}),
    readAttachment:async(_store,path,opts)=>{assert.match(path,/attachments\/1$/);assert.ok(opts.maxBytes>=png.length);return {base64:png.toString('base64'),size:png.length,type:'application/octet-stream'}},
    closeStore:async()=>{},
   };
   const config={platform:'http://127.0.0.1:'+server.address().port,token:'fixture-token',maxPerStore:50,maxHistory:50,closeAfterSync:false};
   const summary=await syncStore({adapter,store,source:{store_id:'amz_uk'},mode:'new',rangeDays:7,config,trigger:'auto'});
-  assert.equal(uploaded.bytes.length,png.length);assert.match(uploaded.url,/source_kind=ziniao/);assert.match(uploaded.url,/external_attachment_id=ziniao/);
+  assert.equal(uploaded.bytes.length,png.length);assert.match(uploaded.url,/source_kind=ziniao/);assert.match(uploaded.url,/external_attachment_id=ziniao/);assert.match(uploaded.url,/message_at=/);
   assert.equal(summary.imagesUploaded,1);assert.equal(summary.imageErrors,0);assert.equal(summary.threads,1);
   const message=received.threads[0].messages[0];
   assert.equal(message.body_text,'');assert.equal(message.attachments[0].attachment_id,'amatt_test');
   assert.equal('_download_path' in message.attachments[0],false);assert.equal(received.threads[0].messages[0].attachments[0].name,'photo.jpg');
  }finally{await new Promise(resolve=>server.close(resolve))}
+});
+test('Ziniao attachment retention follows the buyer message date',()=>{
+ const now=Date.parse('2027-04-01T00:00:00.000Z');
+ assert.equal(withinAttachmentRetention(new Date(now-90*86400000+1000).toISOString(),now),true);
+ assert.equal(withinAttachmentRetention(new Date(now-90*86400000-1000).toISOString(),now),false);
+ assert.equal(withinAttachmentRetention('1970-01-01T00:00:00.000Z',now),false);
+ assert.equal(withinAttachmentRetention('',now),false);
 });
 test('Ziniao auto sync interval is configurable',()=>{
  const old=process.env.ZINIAO_AUTO_SYNC_MS;process.env.ZINIAO_AUTO_SYNC_MS='120000';

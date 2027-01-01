@@ -235,14 +235,22 @@ export async function stabilizeInboxList(adapter,store,initial,{delayMs=1500,rou
 const itemKey=item=>item?.orderId?`o:${item.orderId}|${item.buyer||''}`:`b:${item?.buyer||''}|s:${item?.subject||''}`;
 const ZINIAO_IMAGE_TYPES=new Set(['image/png','image/jpeg','image/webp','image/gif']);
 const MAX_ZINIAO_IMAGE_BYTES=8*1024*1024;
+const ATTACHMENT_RETENTION_MS=90*86400000;
 const uploadedZiniaoImages=new Map();
+export function withinAttachmentRetention(sentAt,nowMs=Date.now()){
+ const time=Date.parse(sentAt||'');
+ return Number.isFinite(time)&&time>=nowMs-ATTACHMENT_RETENTION_MS;
+}
 async function attachZiniaoImages({adapter,store,source,config,thread}){
  let uploaded=0,failed=0;
  for(const message of thread.messages){
+  // Retention is based on the message date, not the sync date: older
+  // conversations keep their text metadata but never upload image bytes.
+  const withinRetention=withinAttachmentRetention(message.sent_at);
   for(const attachment of message.attachments||[]){
    const pagePath=String(attachment._download_path||'');
    if(!pagePath)continue;
-   if(message.role!=='buyer'||!ZINIAO_IMAGE_TYPES.has(String(attachment.type||'').toLowerCase())){delete attachment._download_path;continue}
+   if(message.role!=='buyer'||!withinRetention||!ZINIAO_IMAGE_TYPES.has(String(attachment.type||'').toLowerCase())){delete attachment._download_path;continue}
    const cacheKey=message.external_message_id+'\u0000'+(attachment.external_attachment_id||attachment.name);
    const cached=uploadedZiniaoImages.get(cacheKey);
    if(cached){Object.assign(attachment,cached);delete attachment._download_path;continue}
@@ -251,7 +259,7 @@ async function attachZiniaoImages({adapter,store,source,config,thread}){
     const bytes=Buffer.from(String(data.base64||''),'base64');
     if(!bytes.length||bytes.length>MAX_ZINIAO_IMAGE_BYTES)throw new Error('图片大小不合法');
     const externalAttachmentId=attachment.external_attachment_id||('ziniao:'+shaId(attachment.name+'|'+pagePath).slice(0,24));
-    const query=new URLSearchParams({store_id:source.store_id,source_kind:'ziniao',external_thread_id:thread.external_thread_id,external_message_id:message.external_message_id,external_attachment_id:externalAttachmentId,name:attachment.name||'image',content_type:attachment.type||'',inline:'0'});
+    const query=new URLSearchParams({store_id:source.store_id,source_kind:'ziniao',external_thread_id:thread.external_thread_id,external_message_id:message.external_message_id,external_attachment_id:externalAttachmentId,name:attachment.name||'image',content_type:attachment.type||'',inline:'0',message_at:message.sent_at});
     const response=await fetch(config.platform+'/api/internal/amazon/attachments?'+query.toString(),{method:'POST',headers:{authorization:'Bearer '+config.token,'content-type':'application/octet-stream'},body:bytes,signal:AbortSignal.timeout(120000)});
     const result=await response.json().catch(()=>({}));
     if(!response.ok||!result?.attachment?.id)throw new Error(result?.error||('平台图片上传失败 HTTP '+response.status));
@@ -268,6 +276,7 @@ async function attachZiniaoImages({adapter,store,source,config,thread}){
 export async function syncStore({adapter,store,source,mode,rangeDays,config,trigger,goBack,goInbox}){
  const started_at=new Date().toISOString();let targets=[],truncated=false;
  const threads=[];let unparsed=0,imagesUploaded=0,imageErrors=0;const errors=[];
+ let activeThreadIds=null;
  const readOne=async item=>{
   try{
    const thread=mode==='history'?await adapter.readReviewConversation(store,item):await adapter.readConversation(store,item);
@@ -287,6 +296,7 @@ export async function syncStore({adapter,store,source,mode,rangeDays,config,trig
   // Indices refer to the current DOM. Amazon may re-render or remove rows
   // after a conversation is opened, so remember the initial rows by content
   // and re-read the list after each conversation instead of trusting indices.
+  const initialCount=(list.items||[]).length;
   const wanted=new Set((list.items||[]).slice(0,config.maxPerStore).map(itemKey));
   const seen=new Set();
   for(let guard=0;guard<wanted.size+1;guard++){
@@ -307,6 +317,7 @@ export async function syncStore({adapter,store,source,mode,rangeDays,config,trig
    if(!refreshed)break;
    list=refreshed;
   }
+  if(errors.length===0&&unparsed===0&&targets.length===threads.length&&seen.size>=wanted.size&&initialCount<=config.maxPerStore)activeThreadIds=threads.map(thread=>thread.external_thread_id);
   // Leave the store browser on the inbox for the next sync instead of on the
   // last opened conversation.
   if(targets.length&&typeof goBack==='function'){
@@ -317,10 +328,11 @@ export async function syncStore({adapter,store,source,mode,rangeDays,config,trig
  const finished_at=new Date().toISOString();
  const runId=randomUUID();
  await platformFetch(config,'/api/internal/amazon/ingest',{method:'POST',body:JSON.stringify({
-  run:{run_id:runId,store_id:source.store_id,source_kind:'ziniao',trigger:trigger||'manual',mode,range_days:Number(rangeDays)||0,status:errors.length&&threads.length===0?'failed':'done',started_at,finished_at,error:errors.slice(0,3).join('；'),stats:{scanned:targets.length,threads:threads.length,messages:threads.reduce((sum,t)=>sum+t.messages.length,0),unparsed,truncated,errors:errors.length,imagesUploaded:imagesUploaded,imageErrors:imageErrors}},
+  run:{run_id:runId,store_id:source.store_id,source_kind:'ziniao',trigger:trigger||'manual',mode,range_days:Number(rangeDays)||0,status:errors.length&&threads.length===0?'failed':'done',started_at,finished_at,error:errors.slice(0,3).join('；'),stats:{scanned:targets.length,threads:threads.length,messages:threads.reduce((sum,t)=>sum+t.messages.length,0),unparsed,truncated,errors:errors.length,imagesUploaded:imagesUploaded,imageErrors:imageErrors,activeSnapshotComplete:activeThreadIds!==null}},
   threads,
+  ...(activeThreadIds!==null?{active_threads:activeThreadIds}:{}),
  })});
- return {run_id:runId,scanned:targets.length,threads:threads.length,messages:threads.reduce((sum,t)=>sum+t.messages.length,0),unparsed,truncated,errors,imagesUploaded,imageErrors};
+ return {run_id:runId,scanned:targets.length,threads:threads.length,messages:threads.reduce((sum,t)=>sum+t.messages.length,0),unparsed,truncated,errors,imagesUploaded,imageErrors,activeThreads:activeThreadIds};
 }
 export async function startConnector({config}={}){
  config=config||connectorConfig();
