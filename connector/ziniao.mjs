@@ -15,6 +15,9 @@
  */
 import {spawn} from 'node:child_process';
 import {existsSync} from 'node:fs';
+import {mkdtemp,writeFile,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
 import {createAmazonAdapter,caseIdFromUrl,normalizeReviewBody,parseMessageDate,INBOX_URL} from '../lib/platforms/amazon.js';
 import {lastJsonObject} from '../lib/proc.js';
@@ -57,6 +60,7 @@ export function connectorConfig(argv=process.argv.slice(2)){
   heartbeatMs:Math.max(5000,Number(args['heartbeat-ms']||process.env.ZINIAO_CONNECTOR_HEARTBEAT_MS||DEFAULT_HEARTBEAT_MS)),
   maxPerStore:Math.max(1,Number(args['max-per-store']||process.env.ZINIAO_CONNECTOR_MAX||50)),
   maxHistory:Math.max(1,Number(args['max-history']||process.env.ZINIAO_CONNECTOR_HISTORY_MAX||50)),
+  autoSyncMs:Math.max(0,Number(args['auto-sync-ms']??process.env.ZINIAO_AUTO_SYNC_MS??process.env.AMAZON_AUTO_SYNC_MS??300000)),
   closeAfterSync:args['keep-open']?false:false,
   once:Boolean(args.once),
  };
@@ -117,6 +121,10 @@ export function makeZiniaoClient(config,logger=console){
  };
 }
 export function shaId(value){return createHash('sha256').update(String(value)).digest('hex')}
+export function attachmentMime(name){
+ const ext=String(name||'').toLowerCase().split('.').pop();
+ return ({png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',gif:'image/gif',pdf:'application/pdf'})[ext]||'';
+}
 /**
  * Pure normalized thread builder for one Ziniao conversation. Message IDs are
  * deterministic hashes of conversation + direction + time + body, since the
@@ -133,8 +141,16 @@ export function buildZiniaoThread({store,item,thread}){
   const parsedDate=parseMessageDate(raw?.dateRaw||raw?.date||'',new Date());
   const dateIso=parsedDate?.iso||'1970-01-01T00:00:00.000Z';
   const body=normalizeReviewBody(raw?.body||'').trim();
-  if(!body)continue;
-  const externalMessageId='ziniao:'+shaId([externalThreadId,role,dateIso,body,index].join('|')).slice(0,48);
+  const attachments=(Array.isArray(raw?.attachments)?raw.attachments:[]).map((a)=>{
+   const name=String(a?.name||'附件').replace(/\s+/g,' ').trim().slice(0,200)||'附件';
+   const path=String(a?.path||'').trim();
+   return {name,type:attachmentMime(name),size:0,external_attachment_id:path?'ziniao:'+shaId(name+'|'+path).slice(0,24):'',_download_path:path};
+  });
+  if(!attachments.length&&raw?.hasAttachment)attachments.push({name:'附件',type:'',size:0,external_attachment_id:'',_download_path:''});
+  if(!body&&!attachments.length)continue;
+  const parts=[externalThreadId,role,dateIso,body,index];
+  if(attachments.length)parts.push(attachments.map(a=>a.external_attachment_id||a.name).join(','));
+  const externalMessageId='ziniao:'+shaId(parts.join('|')).slice(0,48);
   messages.push({
    external_message_id:externalMessageId,
    role,
@@ -143,7 +159,7 @@ export function buildZiniaoThread({store,item,thread}){
    sent_at:dateIso,
    in_reply_to:'',
    references:[],
-   attachments:raw?.hasAttachment?[{name:'附件',size:0,type:''}]:[],
+   attachments,
    source_meta:{zcase:caseId,dir:String(raw?.dir||''),rawDate:String(raw?.dateRaw||raw?.date||'')},
   });
  }
@@ -165,6 +181,12 @@ export async function platformFetch(config,path,options={}){
  if(!response.ok)throw new Error(data.error||('平台接口失败 HTTP '+response.status));
  return data;
 }
+async function platformDownloadAttachment(config,attachmentId){
+ const response=await fetch(config.platform+'/api/internal/amazon/attachments/'+encodeURIComponent(attachmentId),{headers:{authorization:'Bearer '+config.token},signal:AbortSignal.timeout(Number(process.env.ZINIAO_CONNECTOR_HTTP_TIMEOUT_MS)||120000)});
+ if(!response.ok){const data=await response.json().catch(()=>({}));throw new Error(data.error||('下载回复图片失败 HTTP '+response.status))}
+ return Buffer.from(await response.arrayBuffer());
+}
+const ATTACHMENT_EXT={ 'image/png':'.png','image/jpeg':'.jpg','image/webp':'.webp','image/gif':'.gif' };
 function dateKey(date){return date.toISOString().slice(0,10)}
 const navigateRetryable=/Bridge 返回超时|NAVIGATION_NETWORK_ERROR|ERR_ABORTED|TARGET_NOT_IN_RAW_LIST|PAGE_TARGET_NOT_FOUND/i;
 /**
@@ -211,14 +233,46 @@ export async function stabilizeInboxList(adapter,store,initial,{delayMs=1500,rou
  return list;
 }
 const itemKey=item=>item?.orderId?`o:${item.orderId}|${item.buyer||''}`:`b:${item?.buyer||''}|s:${item?.subject||''}`;
+const ZINIAO_IMAGE_TYPES=new Set(['image/png','image/jpeg','image/webp','image/gif']);
+const MAX_ZINIAO_IMAGE_BYTES=8*1024*1024;
+const uploadedZiniaoImages=new Map();
+async function attachZiniaoImages({adapter,store,source,config,thread}){
+ let uploaded=0,failed=0;
+ for(const message of thread.messages){
+  for(const attachment of message.attachments||[]){
+   const pagePath=String(attachment._download_path||'');
+   if(!pagePath)continue;
+   if(message.role!=='buyer'||!ZINIAO_IMAGE_TYPES.has(String(attachment.type||'').toLowerCase())){delete attachment._download_path;continue}
+   const cacheKey=message.external_message_id+'\u0000'+(attachment.external_attachment_id||attachment.name);
+   const cached=uploadedZiniaoImages.get(cacheKey);
+   if(cached){Object.assign(attachment,cached);delete attachment._download_path;continue}
+   try{
+    const data=await adapter.readAttachment(store,pagePath,{maxBytes:MAX_ZINIAO_IMAGE_BYTES});
+    const bytes=Buffer.from(String(data.base64||''),'base64');
+    if(!bytes.length||bytes.length>MAX_ZINIAO_IMAGE_BYTES)throw new Error('图片大小不合法');
+    const externalAttachmentId=attachment.external_attachment_id||('ziniao:'+shaId(attachment.name+'|'+pagePath).slice(0,24));
+    const query=new URLSearchParams({store_id:source.store_id,source_kind:'ziniao',external_thread_id:thread.external_thread_id,external_message_id:message.external_message_id,external_attachment_id:externalAttachmentId,name:attachment.name||'image',content_type:attachment.type||'',inline:'0'});
+    const response=await fetch(config.platform+'/api/internal/amazon/attachments?'+query.toString(),{method:'POST',headers:{authorization:'Bearer '+config.token,'content-type':'application/octet-stream'},body:bytes,signal:AbortSignal.timeout(120000)});
+    const result=await response.json().catch(()=>({}));
+    if(!response.ok||!result?.attachment?.id)throw new Error(result?.error||('平台图片上传失败 HTTP '+response.status));
+    attachment.attachment_id=result.attachment.id;attachment.name=result.attachment.name||attachment.name;attachment.type=result.attachment.type||attachment.type;attachment.size=Number(result.attachment.size)||bytes.length;
+    uploadedZiniaoImages.set(cacheKey,{attachment_id:attachment.attachment_id,name:attachment.name,type:attachment.type,size:attachment.size});
+    uploaded+=1;
+   }catch(error){failed+=1;console.error('紫鸟图片上传失败：'+String(error?.message||error).slice(0,160))}
+   finally{delete attachment._download_path}
+  }
+  for(const attachment of message.attachments||[])delete attachment._download_path;
+ }
+ return {uploaded,failed};
+}
 export async function syncStore({adapter,store,source,mode,rangeDays,config,trigger,goBack,goInbox}){
  const started_at=new Date().toISOString();let targets=[],truncated=false;
- const threads=[];let unparsed=0;const errors=[];
+ const threads=[];let unparsed=0,imagesUploaded=0,imageErrors=0;const errors=[];
  const readOne=async item=>{
   try{
    const thread=mode==='history'?await adapter.readReviewConversation(store,item):await adapter.readConversation(store,item);
    const normalized=buildZiniaoThread({store,item,thread});
-   if(normalized)threads.push(normalized);else unparsed+=1;
+   if(normalized){const images=await attachZiniaoImages({adapter,store,source,config,thread:normalized});imagesUploaded+=images.uploaded;imageErrors+=images.failed;threads.push(normalized)}else unparsed+=1;
   }catch(error){unparsed+=1;errors.push(String(error?.message||error).slice(0,160))}
  };
  if(mode==='history'){
@@ -263,10 +317,10 @@ export async function syncStore({adapter,store,source,mode,rangeDays,config,trig
  const finished_at=new Date().toISOString();
  const runId=randomUUID();
  await platformFetch(config,'/api/internal/amazon/ingest',{method:'POST',body:JSON.stringify({
-  run:{run_id:runId,store_id:source.store_id,source_kind:'ziniao',trigger:trigger||'manual',mode,range_days:Number(rangeDays)||0,status:errors.length&&threads.length===0?'failed':'done',started_at,finished_at,error:errors.slice(0,3).join('；'),stats:{scanned:targets.length,threads:threads.length,messages:threads.reduce((sum,t)=>sum+t.messages.length,0),unparsed,truncated,errors:errors.length}},
+  run:{run_id:runId,store_id:source.store_id,source_kind:'ziniao',trigger:trigger||'manual',mode,range_days:Number(rangeDays)||0,status:errors.length&&threads.length===0?'failed':'done',started_at,finished_at,error:errors.slice(0,3).join('；'),stats:{scanned:targets.length,threads:threads.length,messages:threads.reduce((sum,t)=>sum+t.messages.length,0),unparsed,truncated,errors:errors.length,imagesUploaded:imagesUploaded,imageErrors:imageErrors}},
   threads,
  })});
- return {run_id:runId,scanned:targets.length,threads:threads.length,messages:threads.reduce((sum,t)=>sum+t.messages.length,0),unparsed,truncated,errors};
+ return {run_id:runId,scanned:targets.length,threads:threads.length,messages:threads.reduce((sum,t)=>sum+t.messages.length,0),unparsed,truncated,errors,imagesUploaded,imageErrors};
 }
 export async function startConnector({config}={}){
  config=config||connectorConfig();
@@ -274,7 +328,7 @@ export async function startConnector({config}={}){
  const logger={warn:message=>console.error(message),info:()=>{}};
  const ziniao=makeZiniaoClient(config,logger);
  const adapter=createAmazonAdapter({ziniao,settings:{cliEnabled:{ziniao:true},channelEnabled:{amazon:true}},logger});
- let sources=[],knownStores=[],stopped=false,timer=null;
+ let sources=[],knownStores=[],stopped=false,timer=null,nextAuto=config.once?Infinity:Date.now()+Math.min(30000,config.autoSyncMs||30000);
  async function refresh(){
   const [data,stores]=await Promise.all([platformFetch(config,'/api/internal/amazon/config'),adapter.listStores()]);
   sources=filterByAllowList((data.sources||[]).filter(item=>item.kind==='ziniao'),item=>item.external_key,config.allowStoreIds);
@@ -283,6 +337,10 @@ export async function startConnector({config}={}){
  async function heartbeat(){
   try{await platformFetch(config,'/api/internal/amazon/heartbeat',{method:'POST',body:JSON.stringify({available:knownStores.map(store=>({kind:'ziniao',external_key:store.storeId,label:store.storeName})),version:'ziniao-connector-1'})})}catch(error){console.error('心跳失败：'+error.message)}
  }
+ const goInbox=async target=>{
+  const result=await ziniao.call(['page','exec','--store-id',target.storeId,'--script',`location.href=${JSON.stringify(INBOX_URL)}`],{timeoutMs:20000});
+  if(!result.ok)throw new Error(result.error?.message||'返回会话列表失败');
+ };
  async function handle(command){
   const payload=command.payload||{};
   try{
@@ -292,19 +350,32 @@ export async function startConnector({config}={}){
    if(!store)throw new Error('紫鸟账号下找不到店铺 '+source.external_key);
    if(command.command_type==='sync'||command.command_type==='sync_history'){
     const mode=command.command_type==='sync_history'?'history':'new';
-    const goInbox=async target=>{
-     const result=await ziniao.call(['page','exec','--store-id',target.storeId,'--script',`location.href=${JSON.stringify(INBOX_URL)}`],{timeoutMs:20000});
-     if(!result.ok)throw new Error(result.error?.message||'返回会话列表失败');
-    };
     const summary=await syncStore({adapter,store,source,mode,rangeDays:payload.range_days,config,trigger:mode==='history'?'history':'manual',goBack:goInbox,goInbox});
-    await platformFetch(config,'/api/internal/amazon/commands/'+command.command_id+'/result',{method:'POST',body:JSON.stringify({status:'done',result:{threads:summary.threads,messages:summary.messages,unparsed:summary.unparsed,truncated:summary.truncated}})});
-    console.log(`同步完成：${summary.scanned} 个会话，${summary.threads} 个有效，${summary.messages} 条消息，未识别 ${summary.unparsed}${summary.truncated?'（有截断）':''}`);
+    await platformFetch(config,'/api/internal/amazon/commands/'+command.command_id+'/result',{method:'POST',body:JSON.stringify({status:'done',result:{threads:summary.threads,messages:summary.messages,unparsed:summary.unparsed,truncated:summary.truncated,imagesUploaded:summary.imagesUploaded||0,imageErrors:summary.imageErrors||0}})});
+    console.log(`同步完成：${summary.scanned} 个会话，${summary.threads} 个有效，${summary.messages} 条消息，图片上传 ${summary.imagesUploaded||0} 张，未识别 ${summary.unparsed}${summary.truncated?'（有截断）':''}`);
    }else if(command.command_type==='fill_reply'){
     if(!payload.external_thread_id)throw new Error('指令缺少紫鸟会话 ID');
-    if(!payload.text)throw new Error('指令缺少回复正文');
-    const result=await adapter.fillComposer(store,payload.text,{caseId:payload.external_thread_id});
-    await platformFetch(config,'/api/internal/amazon/commands/'+command.command_id+'/result',{method:'POST',body:JSON.stringify({status:'done',result:{filled:result?.filled===true,length:Number(payload.text.length),url:result?.url||'',located:true}})});
-    console.log('已填入紫鸟回复框，等待人工发送：'+payload.external_thread_id);
+    const replyAttachments=Array.isArray(payload.attachments)?payload.attachments:[];
+    if(!payload.text&&!replyAttachments.length)throw new Error('指令缺少回复正文或图片');
+    if(replyAttachments.length>5)throw new Error('单条回复图片不能超过 5 张');
+    let tempDir=null;
+    try{
+     const localFiles=[];
+     if(replyAttachments.length){
+      tempDir=await mkdtemp(join(tmpdir(),'amz-ziniao-reply-'));
+      for(const [index,attachment] of replyAttachments.entries()){
+       if(!attachment?.id)throw new Error('回复图片缺少标识');
+       const bytes=await platformDownloadAttachment(config,attachment.id);
+       const name=`attachment-${index+1}${ATTACHMENT_EXT[attachment.type]||'.img'}`;
+       const local=join(tempDir,name);
+       await writeFile(local,bytes);
+       localFiles.push(local);
+      }
+     }
+     const result=await adapter.fillComposer(store,String(payload.text||''),{caseId:payload.external_thread_id,attachments:localFiles});
+     await platformFetch(config,'/api/internal/amazon/commands/'+command.command_id+'/result',{method:'POST',body:JSON.stringify({status:'done',result:{filled:result?.filled===true,length:String(payload.text||'').length,attachments:localFiles.length,attachmentStage:result?.attachmentStage||'',url:result?.url||'',located:true}})});
+     console.log('已填入紫鸟回复框（图片 '+localFiles.length+' 张），等待人工发送：'+payload.external_thread_id);
+    }finally{if(tempDir)await rm(tempDir,{recursive:true,force:true}).catch(()=>{})}
    }else throw new Error('紫鸟连接器不支持的指令：'+command.command_type);
   }catch(error){
    const uncertain=/timeout|aborted/i.test(error.message||'');
@@ -312,9 +383,24 @@ export async function startConnector({config}={}){
    try{await platformFetch(config,'/api/internal/amazon/commands/'+command.command_id+'/result',{method:'POST',body:JSON.stringify({status:uncertain?'uncertain':'failed',error:(error.message||String(error)).slice(0,500)})})}catch{}
   }
  }
+ async function autoSync(){
+  if(!config.autoSyncMs||stopped)return;
+  try{
+   await refresh();
+   for(const source of sources){
+    const store=knownStores.find(item=>String(item.storeId)===String(source.external_key));
+    if(!store){console.error('自动同步跳过：紫鸟账号下找不到店铺 '+source.external_key);continue}
+    try{
+     const summary=await syncStore({adapter,store,source,mode:'new',rangeDays:7,config,trigger:'auto',goBack:goInbox,goInbox});
+     console.log(`自动同步完成：${store.storeName} ${summary.scanned} 个会话，${summary.threads} 个有效，${summary.messages} 条消息，图片上传 ${summary.imagesUploaded||0} 张，未识别 ${summary.unparsed}${summary.truncated?'（有截断）':''}`);
+    }catch(error){console.error(`自动同步失败：${store.storeName} `+String(error?.message||error).slice(0,240))}
+   }
+  }catch(error){console.error('自动同步失败：'+String(error?.message||error).slice(0,240))}
+ }
  async function poll(){
   if(stopped)return;
-  try{const claimed=await platformFetch(config,'/api/internal/amazon/commands/claim',{method:'POST',body:JSON.stringify({limit:1})});if(claimed?.command)await handle(claimed.command)}catch(error){console.error('领取指令失败：'+(error.message||String(error)))}
+  try{const claimed=await platformFetch(config,'/api/internal/amazon/commands/claim',{method:'POST',body:JSON.stringify({limit:1})});if(claimed?.command){await handle(claimed.command);if(['sync','sync_history'].includes(claimed.command.command_type))nextAuto=Date.now()+config.autoSyncMs}}catch(error){console.error('领取指令失败：'+(error.message||String(error)))}
+  if(!stopped&&!config.once&&config.autoSyncMs>0&&Date.now()>=nextAuto){await autoSync();nextAuto=Date.now()+config.autoSyncMs}
   if(!stopped)timer=setTimeout(poll,config.pollMs);
  }
  await refresh();

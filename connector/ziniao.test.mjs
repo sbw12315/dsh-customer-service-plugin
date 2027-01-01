@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import {buildZiniaoThread,ensureInbox,filterByAllowList,parseAllowStoreIds,shaId,syncStore} from './ziniao.mjs';
+import {buildZiniaoThread,ensureInbox,filterByAllowList,parseAllowStoreIds,shaId,syncStore,connectorConfig} from './ziniao.mjs';
 
 const store={storeId:'27630232762680',storeName:'Amazon-Cozynome-管理员'};
 const item={buyer:'Ara',subject:'Order inquiry from Amazon customer Ara',orderId:'112-5359557-5445037',caseId:'case-abc',index:0};
@@ -105,4 +105,34 @@ test('syncStore follows rows whose list index changes and returns from a thread 
   assert.equal(summary.scanned,2);assert.equal(summary.threads,2);assert.equal(summary.unparsed,0);
   assert.deepEqual(received.threads.map(entry=>entry.external_thread_id).sort(),['case-a','case-b']);
  }finally{await new Promise(resolve=>server.close(resolve))}
+});
+
+test('attachment-only buyer messages keep the image and upload it before ingest',async()=>{
+ const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2c1sAAAAASUVORK5CYII=','base64');
+ let uploaded=null,received=null;
+ const server=http.createServer(async(req,res)=>{
+  const chunks=[];for await(const chunk of req)chunks.push(chunk);const raw=Buffer.concat(chunks);
+  if(req.url.startsWith('/api/internal/amazon/attachments?')){uploaded={url:req.url,bytes:raw};res.writeHead(201,{'content-type':'application/json'});res.end(JSON.stringify({ok:true,attachment:{id:'amatt_test',name:'photo.jpg',type:'image/jpeg',size:raw.length}}));return}
+  received=JSON.parse(raw.toString('utf8'));res.writeHead(200,{'content-type':'application/json'});res.end('{"ok":true}');
+ });
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ try{
+  const adapter={
+   prepare:async()=>{},listConversations:async()=>({items:[{...item,index:0}]}),
+   readConversation:async()=>({url:'https://sellercentral.amazon.com/messaging/inbox-v3?cc=case-image&fi=responseNeeded',buyer:'Ara',orderId:'112-5359557-5445037',topic:'Photo',messages:[{dir:'in',dateRaw:'2026年12月31日 下午6:33',body:'',hasAttachment:true,attachments:[{name:'photo.jpg',path:'/messaging/api/global/cases/case-image/messages/m1/attachments/1'}]}]}),
+   readAttachment:async(_store,path,opts)=>{assert.match(path,/attachments\/1$/);assert.ok(opts.maxBytes>=png.length);return {base64:png.toString('base64'),size:png.length,type:'application/octet-stream'}},
+   closeStore:async()=>{},
+  };
+  const config={platform:'http://127.0.0.1:'+server.address().port,token:'fixture-token',maxPerStore:50,maxHistory:50,closeAfterSync:false};
+  const summary=await syncStore({adapter,store,source:{store_id:'amz_uk'},mode:'new',rangeDays:7,config,trigger:'auto'});
+  assert.equal(uploaded.bytes.length,png.length);assert.match(uploaded.url,/source_kind=ziniao/);assert.match(uploaded.url,/external_attachment_id=ziniao/);
+  assert.equal(summary.imagesUploaded,1);assert.equal(summary.imageErrors,0);assert.equal(summary.threads,1);
+  const message=received.threads[0].messages[0];
+  assert.equal(message.body_text,'');assert.equal(message.attachments[0].attachment_id,'amatt_test');
+  assert.equal('_download_path' in message.attachments[0],false);assert.equal(received.threads[0].messages[0].attachments[0].name,'photo.jpg');
+ }finally{await new Promise(resolve=>server.close(resolve))}
+});
+test('Ziniao auto sync interval is configurable',()=>{
+ const old=process.env.ZINIAO_AUTO_SYNC_MS;process.env.ZINIAO_AUTO_SYNC_MS='120000';
+ try{const cfg=connectorConfig([]);assert.equal(cfg.autoSyncMs,120000)}finally{if(old===undefined)delete process.env.ZINIAO_AUTO_SYNC_MS;else process.env.ZINIAO_AUTO_SYNC_MS=old}
 });
