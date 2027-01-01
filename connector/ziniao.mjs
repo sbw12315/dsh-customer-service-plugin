@@ -405,11 +405,12 @@ export async function startConnector({config}={}){
  }
  await refresh();
  await heartbeat();
+ const heartbeatTimer=setInterval(heartbeat,config.heartbeatMs);
  console.log('紫鸟连接器已启动：'+sources.length+' 个来源 → '+config.platform);
  if(config.once){await poll();return}
  await poll();
  await new Promise(resolve=>{
-  const stop=()=>{stopped=true;clearTimeout(timer);resolve()};
+  const stop=()=>{stopped=true;clearTimeout(timer);clearInterval(heartbeatTimer);resolve()};
   process.once('SIGINT',stop);process.once('SIGTERM',stop);
  });
 }
